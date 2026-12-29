@@ -14,6 +14,7 @@ internal class OpusAudio {
     private var encoderTimestampUs = 0L
     private val encoderCaptureTimes = ArrayDeque<Long>()
     private var decoderChannels = 0
+    private var decodeTimestampUs = 0L
 
     fun prepare(): Map<String, Boolean> {
         val canEncode = try {
@@ -126,8 +127,6 @@ internal class OpusAudio {
         }
         return pcm.toByteArray()
     }
-
-    private var decodeTimestampUs = 0L
 
     fun close() {
         release(encoder)

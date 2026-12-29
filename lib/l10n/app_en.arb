@@ -20,10 +20,9 @@
   "microphone": "Microphone",
   "mute": "Mute",
   "unmute": "Unmute",
-  "muted": "Muted",
-  "unmuted": "Unmuted",
-  "openMic": "Open mic",
-  "pttOnly": "Disable for push to talk only",
+  "micMode": "Microphone mode",
+  "micModeOpen": "Always on",
+  "micModePtt": "Push to talk",
   "holdToTalk": "Hold to Talk",
   "fullscreenPtt": "Fullscreen PTT",
   "back": "Back",
@@ -34,42 +33,13 @@
   "earpiece": "Phone earpiece",
   "useSpeaker": "Use speaker",
   "useEarpiece": "Use phone earpiece",
-  "output": "Audio output",
   "routeUnavailable": "Audio route unavailable",
   "diagnostics": "Diagnostics",
   "diagnosticsHint": "Technical details are shown in English.",
-  "inVoiceChat": "Currently in voicechat",
   "connectedAs": "Connected as {username}",
   "@connectedAs": {
     "placeholders": {
       "username": {
-        "type": "String"
-      }
-    }
-  },
-  "usernameValue": "Username {username}",
-  "@usernameValue": {
-    "placeholders": {
-      "username": {
-        "type": "String"
-      }
-    }
-  },
-  "microphoneValue": "Microphone: {status}",
-  "@microphoneValue": {
-    "placeholders": {
-      "status": {
-        "type": "String"
-      }
-    }
-  },
-  "playbackValue": "Playback: {status} · {route}",
-  "@playbackValue": {
-    "placeholders": {
-      "status": {
-        "type": "String"
-      },
-      "route": {
         "type": "String"
       }
     }
@@ -92,8 +62,6 @@
   "openMicOn": "Open mic on",
   "pttReady": "Push to talk ready",
   "micNotCapturing": "Mic is not capturing",
-  "playbackOn": "Audio playback on",
-  "playbackOff": "Audio playback off",
   "audioTestActive": "Audio test is playing your microphone back.",
   "waitingMic": "Waiting for microphone audio...",
   "serverRequired": "Please provide a valid server address",
@@ -117,7 +85,6 @@
       }
     }
   },
-  "unsupportedAudio": "This server sent an audio format the app cannot play yet.",
   "micDenied": "Microphone permission was denied. You can still listen and use chat.",
   "micStartError": "Could not start the microphone.",
   "micReadError": "Microphone stopped unexpectedly.",
@@ -137,11 +104,57 @@
   "notificationChannel": "Voice chat",
   "notificationChannelDescription": "Active Svg-App call controls",
   "user": "user",
-  "opusMicUnavailable": "This server requires Opus microphone audio, but a compatible encoder is unavailable on this device.",
+  "opusMicUnavailable": "This phone cannot encode or decode Opus audio, which this server version needs.",
   "audioNegotiationTimeout": "The server did not confirm the microphone format. Reconnect to try again.",
-  "opusMicFailed": "Opus microphone audio failed. Trying PCM where the server allows it.",
   "reconnecting": "Connection lost. Reconnecting...",
   "connectionLost": "Connection lost. Could not reconnect to the server.",
   "noInternet": "No internet connection. Check your Wi-Fi or mobile data and try again.",
-  "clientTypeBlocked": "This server does not allow the Svg-App client."
+  "clientTypeBlocked": "This server does not allow the Svg-App client.",
+  "waitingForGame": "Waiting for you to join the game...",
+  "olderServer": "This server runs an older SimpleVoice-Geyser version. Install Svg-App 1.1.0 to join it.",
+  "newerServer": "This server runs a newer SimpleVoice-Geyser version. Update Svg-App to join it.",
+  "tokenOnlyServer": "This server only accepts login codes, which this version of the app does not support yet. Ask the server owner to allow password login, or use the web page.",
+  "joinWaitExpired": "You did not join the Minecraft server in time. Join the game, then tap Join again.",
+  "audioCodecFailed": "Voice audio stopped working on this phone and the call ended. Tap Join to try again.",
+  "speakingNow": "Speaking now",
+  "nobodyTalking": "Nobody is talking",
+  "andMore": "and {count} more",
+  "@andMore": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "unknownPlayer": "Unknown player",
+  "playingOn": "Playing on",
+  "openChannel": "Open channel",
+  "openChannelHint": "Players near you",
+  "groupLabel": "Group",
+  "closedGroup": "Closed group",
+  "youLabel": "You",
+  "youAreHeard": "You are heard",
+  "distanceClose": "close",
+  "distanceMedium": "medium",
+  "distanceFar": "far",
+  "directionLeft": "on your left",
+  "directionRight": "on your right",
+  "directionCenter": "centered",
+  "playersInVoice": "In voice chat ({count})",
+  "@playersInVoice": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "membersInGroup": "In this group ({count})",
+  "@membersInGroup": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupPrivateHint": "Players outside the group cannot hear you."
 }

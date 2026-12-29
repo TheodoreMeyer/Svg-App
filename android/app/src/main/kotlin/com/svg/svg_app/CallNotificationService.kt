@@ -25,11 +25,6 @@ class CallNotificationService : Service() {
 
     private fun label(key: String, fallback: String) = labels.getString(key) ?: fallback
 
-    override fun onCreate() {
-        super.onCreate()
-        createChannel()
-    }
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
@@ -44,7 +39,7 @@ class CallNotificationService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            SERVICE_START, SERVICE_UPDATE -> {
+            SERVICE_START -> {
                 readState(intent)
                 createChannel()
                 startForegroundCompat(buildNotification())
@@ -204,7 +199,6 @@ class CallNotificationService : Service() {
         private const val CHANNEL_ID = "simple_voice_app_voice_chat"
         private const val NOTIFICATION_ID = 24055
         private const val SERVICE_START = "simple_voice_app.notification.START"
-        private const val SERVICE_UPDATE = "simple_voice_app.notification.UPDATE"
         private const val SERVICE_STOP = "simple_voice_app.notification.STOP"
         private const val EXTRA_SERVER = "server"
         private const val EXTRA_STATUS = "status"
@@ -214,10 +208,6 @@ class CallNotificationService : Service() {
 
         fun start(context: Context, args: Map<String, Any?>) {
             context.startForegroundServiceCompat(serviceIntent(context, SERVICE_START, args))
-        }
-
-        fun update(context: Context, args: Map<String, Any?>) {
-            context.startForegroundServiceCompat(serviceIntent(context, SERVICE_UPDATE, args))
         }
 
         fun stop(context: Context) {

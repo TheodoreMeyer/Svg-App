@@ -6,28 +6,30 @@
 
 Svg-App is the official Android companion for [SimpleVoice-Geyser](https://github.com/TheodoreMeyer/SimpleVoice-Geyser), bringing voice and server chat to Bedrock players.
 
-## What's new in 1.1.0
+## Current status:
+Waiting on a PR integration on the simple voice geyser plugin to show the actual player skin heads inside the app.
+Last update: 12 - 28 - 2026
 
-- **Opus audio:** native Opus microphone encoding and `svg-v2` spatial playback, using your phone's built-in codecs, with PCM fallback when the server allows it.
-- **Minecraft-inspired UI:** Now the svg-app matches the UI from the Simple Voice Geyser plugin, with textured backgrounds, beveled controls, and dedicated Voice and Chat tabs.
-- **Four languages:** English, Polski, Italiano, and Español. By default and if it's available, the svg-app will follow your device language, otherwise, you can choose one of the current available options and switch during a call without having to reconnect.
-- **Improved push-to-talk:** inline hold-to-talk and fullscreen controls, with screen-reader support.
-- **Localized notifications:** mute, change audio output, reply to chat, or leave the call from Android's notification controls.
-- **Connection updates:** support for SimpleVoice-Geyser 0.1.5 and Velocity server switching, alongside existing 0.1.4 and 0.1.3 compatibility.
-- **Reliable connections:** the app detects your server's version automatically, reconnects after a dropped connection, and tells you when your phone has no internet connection or when a server does not allow the app.
-- **Clearer call controls:** connection status, microphone and playback details, and a live diagnostics panel, with layouts that accommodate large text and landscape.
-- **App optimization:** Previously the app had unnecessary architecture compatibility, this has been dropped and it's now lighter for all devices.
+## What's new in 1.1.1
 
-**Note:** This new version also fixed an ID issue on the app, if you update as is, you will have 2 installations on your device; 1.0.2 and 1.1.0. Make sure to delete the previous one before updating to this newest version. Your saved servers and passwords are not carried over, so you will need to enter them again.
-
-**Disclaimer:** This will only happen on this version, any future releases after 1.1.0 will install as updates correctly.
+- **SimpleVoice-Geyser 0.2.0 support:** Svg-App now signs in the way the new plugin expects. This version works with SimpleVoice-Geyser 0.2.x servers only. If your server still runs 0.1.x, keep using Svg-App 1.1.0. Ask your server admin to update.
+- **New Voice chat UI:** the Voice tab shows each player you can hear as a card with a pixel face, a level meter, and, in the open channel, whether they are close or far and on which side. Quiet players appear as small chips below. When you speak, a card with your own level confirms you are heard.
+- **Groups:** if you are in a voice group, the Voice tab shows its name, whether it is closed, and its members.
+- **Controls at the bottom:** the microphone, hold-to-talk or open-mic button, and speaker switch now stay at the bottom of the screen on both tabs, and a chip shows where the sound is playing.
+- **Waiting for Minecraft:** if the server waits for you to enter the game, the app shows a countdown instead of failing.
+- **Clearer messages:** the app tells you what to do when the server is older or newer than the app, uses login codes only, when your phone cannot handle Opus audio, when you did not join the game in time, or when voice audio stops working.
+- **Android 10 or later:** audio now always uses your phone's built-in Opus codec, older versions of android are now deprecated because of this (though it shouldn't affect most users, most current phones are on android 15).
+- **Call volume:** the volume buttons now change the call volume, for both the earpiece and the speaker, so your media volume is left alone, as it should've been.
+- **Steadier speaker:** voices stay on the speaker once you turn it on. The Diagnostics sheet now also shows where Android is actually playing the voice.
+- **Earpiece like a call:** with the earpiece selected, the screen turns off when the phone is at your ear, so your cheek cannot tap anything.
+- **Microphone mode:** a clear "Always on" or "Push to talk" choice replaces the small checkbox.
 
 ## Download
 For most users, you should just download the latest apk available from [Releases](https://github.com/TheodoreMeyer/Svg-App/releases) and follow step 2 below.
 
 ## Getting started
 
-Requires **Android 7.0 or later** and a SimpleVoice-Geyser server (0.1.3, 0.1.4 or 0.1.5) with app/web access enabled. Opus microphone audio needs a 0.1.5 server and a phone whose built-in codec supports it, typically Android 10 or later; otherwise the app uses PCM where the server allows it.
+Requires **Android 10 or later** and a SimpleVoice-Geyser **0.2.x** server with app/web access enabled. Servers that use login codes only are not supported yet.
 
 1. Install an APK (always recommended to install latest) from [Releases](https://github.com/TheodoreMeyer/Svg-App/releases), or build it from source.
 2. Enter the server's web address, username, and password. Use the SimpleVoice-Geyser web port, not the Minecraft gameplay port.

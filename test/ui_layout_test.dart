@@ -164,7 +164,7 @@ void main() {
       await capture('voice');
       await tester.tap(find.text('Chat'));
       await capture('chat');
-      await tester.tap(find.byKey(const Key('openMicSwitch')));
+      await tester.tap(find.byKey(const Key('micModePtt')));
       await tester.ensureVisible(find.byKey(const Key('openPttButton')));
       await tester.tap(find.byKey(const Key('openPttButton')));
       await capture('ptt');

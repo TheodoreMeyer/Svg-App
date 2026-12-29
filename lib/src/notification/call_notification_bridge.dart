@@ -65,14 +65,8 @@ class NativeCallNotificationBridge implements CallNotificationBridge {
   }
 
   @override
-  Future<bool> requestPermission() async {
-    try {
-      return await _methodChannel.invokeMethod<bool>('requestPermission') ??
-          false;
-    } on MissingPluginException {
-      return false;
-    }
-  }
+  Future<bool> requestPermission() async =>
+      await _invoke('requestPermission') == true;
 
   @override
   Future<void> start({
@@ -82,23 +76,17 @@ class NativeCallNotificationBridge implements CallNotificationBridge {
     required bool speaker,
     String transientStatus = '',
     Map<String, String> labels = const {},
-  }) async {
-    try {
-      await _methodChannel.invokeMethod<void>(
-        'start',
-        _payload(
-          server: server,
-          status: status,
-          muted: muted,
-          speaker: speaker,
-          transientStatus: transientStatus,
-          labels: labels,
-        ),
-      );
-    } on MissingPluginException {
-      return;
-    }
-  }
+  }) => _invoke(
+    'start',
+    _payload(
+      server: server,
+      status: status,
+      muted: muted,
+      speaker: speaker,
+      transientStatus: transientStatus,
+      labels: labels,
+    ),
+  );
 
   @override
   Future<void> update({
@@ -108,30 +96,26 @@ class NativeCallNotificationBridge implements CallNotificationBridge {
     required bool speaker,
     String transientStatus = '',
     Map<String, String> labels = const {},
-  }) async {
-    try {
-      await _methodChannel.invokeMethod<void>(
-        'update',
-        _payload(
-          server: server,
-          status: status,
-          muted: muted,
-          speaker: speaker,
-          transientStatus: transientStatus,
-          labels: labels,
-        ),
-      );
-    } on MissingPluginException {
-      return;
-    }
-  }
+  }) => _invoke(
+    'update',
+    _payload(
+      server: server,
+      status: status,
+      muted: muted,
+      speaker: speaker,
+      transientStatus: transientStatus,
+      labels: labels,
+    ),
+  );
 
   @override
-  Future<void> stop() async {
+  Future<void> stop() => _invoke('stop');
+
+  Future<Object?> _invoke(String method, [Object? arguments]) async {
     try {
-      await _methodChannel.invokeMethod<void>('stop');
+      return await _methodChannel.invokeMethod<Object?>(method, arguments);
     } on MissingPluginException {
-      return;
+      return null;
     }
   }
 
