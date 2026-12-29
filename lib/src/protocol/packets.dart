@@ -99,22 +99,38 @@ bool isTransferStatusPacket(Map<String, Object?> packet) {
       controlPacketMessage(packet).trim() == 'Changing server';
 }
 
-Map<String, String> voicePlayersFromPacket(Map<String, Object?> packet) {
+String? skinId(Object? value) =>
+    value is String && RegExp(r'^[0-9a-f]{16,128}$').hasMatch(value)
+    ? value
+    : null;
+
+class VoicePlayer {
+  const VoicePlayer(this.name, this.skin);
+
+  final String name;
+  final String? skin;
+}
+
+Map<String, VoicePlayer> voicePlayersFromPacket(Map<String, Object?> packet) {
   final players = packet['players'];
   if (players is! List) return const {};
   return {
     for (final player in players)
       if (player is Map && player['uuid'] is String && player['name'] is String)
-        (player['uuid'] as String).toLowerCase(): player['name'] as String,
+        (player['uuid'] as String).toLowerCase(): VoicePlayer(
+          player['name'] as String,
+          skinId(player['skin']),
+        ),
   };
 }
 
 class GroupMember {
-  const GroupMember(this.uuid, this.name, {this.self = false});
+  const GroupMember(this.uuid, this.name, {this.self = false, this.skin});
 
   final String uuid;
   final String name;
   final bool self;
+  final String? skin;
 }
 
 class CurrentGroup {
@@ -139,6 +155,7 @@ CurrentGroup? currentGroupFromPacket(Map<String, Object?> packet) {
             (member['uuid'] as String).toLowerCase(),
             member['name'] as String,
             self: member['self'] == true,
+            skin: skinId(member['skin']),
           ),
   ], hasPassword: packet['currentHasPassword'] == true);
 }

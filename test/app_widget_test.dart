@@ -619,6 +619,49 @@ void main() {
       expect(find.text('Nobody is talking'), findsOneWidget);
     });
 
+    testWidgets('skin ids follow roster and group updates', (tester) async {
+      final client = await join(tester);
+      client.packetHandler!({
+        'type': 'voice_players',
+        'selfSkin': 'aaaaaaaaaaaaaaaa',
+        'players': [
+          {'uuid': uuid, 'name': 'Steve', 'skin': 'bbbbbbbbbbbbbbbb'},
+        ],
+      });
+      await tester.pump();
+      expect(
+        tester.widget<RosterChip>(find.byType(RosterChip)).skin,
+        'bbbbbbbbbbbbbbbb',
+      );
+      client.audioHandler!(frame());
+      await _deliver(tester);
+      expect(
+        tester.widget<SpeakerCard>(find.byType(SpeakerCard)).skin,
+        'bbbbbbbbbbbbbbbb',
+      );
+      client.packetHandler!({
+        'type': 'groups',
+        'current': 'Friends',
+        'members': [
+          {'uuid': uuid, 'name': 'Steve', 'skin': 'cccccccccccccccc'},
+        ],
+      });
+      await tester.pump();
+      expect(
+        tester.widget<SpeakerCard>(find.byType(SpeakerCard)).skin,
+        'cccccccccccccccc',
+      );
+      client.packetHandler!({
+        'type': 'voice_players',
+        'players': [
+          {'uuid': uuid, 'name': 'Steve'},
+        ],
+      });
+      client.packetHandler!({'type': 'groups', 'current': null});
+      await tester.pump();
+      expect(tester.widget<SpeakerCard>(find.byType(SpeakerCard)).skin, isNull);
+    });
+
     testWidgets('a speaker who stops sending drops off the list', (
       tester,
     ) async {
@@ -704,6 +747,12 @@ void main() {
       );
       await _joinForCodecTest(tester, audio, client);
       await tester.pumpAndSettle();
+      client.packetHandler!({
+        'type': 'voice_players',
+        'selfSkin': 'aaaaaaaaaaaaaaaa',
+        'players': [],
+      });
+      await tester.pump();
       expect(find.byType(SpeakerCard), findsNothing);
       audio.emit(Uint8List(1920));
       await tester.pump();
@@ -713,6 +762,10 @@ void main() {
       audio.emit(loud);
       await _deliver(tester);
       expect(find.byType(SpeakerCard), findsOneWidget);
+      expect(
+        tester.widget<SpeakerCard>(find.byType(SpeakerCard)).skin,
+        'aaaaaaaaaaaaaaaa',
+      );
       expect(find.text('You are heard'), findsWidgets);
     });
 
@@ -1666,7 +1719,6 @@ void main() {
       final inline = await tester.startGesture(
         tester.getCenter(find.byKey(const Key('inlinePtt'))),
       );
-      // The scroll view's drag recognizer waits before accepting a hold.
       await tester.pump(kPressTimeout);
       audio.emit(Uint8List(1920));
       await tester.pump();

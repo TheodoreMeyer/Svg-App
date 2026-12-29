@@ -231,20 +231,33 @@ void main() {
     });
 
     test('reads the voice player roster and ignores malformed entries', () {
-      expect(
-        voicePlayersFromPacket({
-          'type': 'voice_players',
-          'players': [
-            {'uuid': 'AAAAAAAA-0000-0000-0000-000000000001', 'name': 'Steve'},
-            {'uuid': 'x'},
-            'junk',
-          ],
-        }),
-        {
-          'aaaaaaaa-0000-0000-0000-000000000001': 'Steve',
-        }.map((key, value) => MapEntry(key, value)),
-      );
+      final players = voicePlayersFromPacket({
+        'type': 'voice_players',
+        'players': [
+          {
+            'uuid': 'AAAAAAAA-0000-0000-0000-000000000001',
+            'name': 'Steve',
+            'skin': '1234567890abcdef',
+          },
+          {'uuid': 'x'},
+          'junk',
+        ],
+      });
+      expect(players.keys.single, 'aaaaaaaa-0000-0000-0000-000000000001');
+      expect(players.values.single.name, 'Steve');
+      expect(players.values.single.skin, '1234567890abcdef');
       expect(voicePlayersFromPacket({'type': 'voice_players'}), isEmpty);
+      expect(skinId('1234567890abcdef'), '1234567890abcdef');
+      for (final invalid in [
+        null,
+        '',
+        'ABCDEF0123456789',
+        'abcdef',
+        'https://example.com/texture/1234567890abcdef',
+        'a' * 129,
+      ]) {
+        expect(skinId(invalid), isNull);
+      }
     });
 
     test('trims and rejects empty chat messages', () {

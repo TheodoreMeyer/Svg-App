@@ -1,8 +1,10 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
 import '../../l10n/generated/app_localizations.dart';
+import 'skin_texture.dart';
 
 const _gray = Color(0xFF898989);
 const _green = Color(0xFF326F20);
@@ -30,17 +32,63 @@ int proximityCells(double gain) =>
 
 int panCell(double pan) => ((pan.clamp(-1.0, 1.0) + 1) / 2 * 4).round();
 
-/// Nothing is fetched, so no name or UUID leaves the phone.
 class PixelHead extends StatelessWidget {
-  const PixelHead({super.key, required this.uuid, this.size = 40});
+  const PixelHead({
+    super.key,
+    required this.uuid,
+    this.size = 40,
+    this.skin,
+    this.textureLoader,
+  });
 
   final String uuid;
   final double size;
+  final String? skin;
+  final Future<ui.Image?> Function(String)? textureLoader;
 
   @override
   Widget build(BuildContext context) => ExcludeSemantics(
-    child: CustomPaint(size: Size.square(size), painter: _HeadPainter(uuid)),
+    child: skin == null
+        ? CustomPaint(size: Size.square(size), painter: _HeadPainter(uuid))
+        : FutureBuilder<ui.Image?>(
+            key: ValueKey(skin),
+            future: (textureLoader ?? loadSkinTexture)(skin!),
+            builder: (context, snapshot) => CustomPaint(
+              size: Size.square(size),
+              painter: snapshot.data == null
+                  ? _HeadPainter(uuid)
+                  : _SkinPainter(snapshot.data!),
+            ),
+          ),
   );
+}
+
+class _SkinPainter extends CustomPainter {
+  _SkinPainter(this.image);
+
+  final ui.Image image;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scale = image.width / 64;
+    final target = Offset.zero & size;
+    final paint = Paint()..filterQuality = FilterQuality.none;
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(8 * scale, 8 * scale, 8 * scale, 8 * scale),
+      target,
+      paint,
+    );
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(40 * scale, 8 * scale, 8 * scale, 8 * scale),
+      target,
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_SkinPainter old) => old.image != image;
 }
 
 class _HeadPainter extends CustomPainter {
@@ -159,6 +207,7 @@ class SpeakerCard extends StatelessWidget {
     this.gain,
     this.group = false,
     this.self = false,
+    this.skin,
   });
 
   final String uuid;
@@ -168,6 +217,7 @@ class SpeakerCard extends StatelessWidget {
   final double? gain;
   final bool group;
   final bool self;
+  final String? skin;
 
   @override
   Widget build(BuildContext context) {
@@ -213,7 +263,7 @@ class SpeakerCard extends StatelessWidget {
         ),
         child: Row(
           children: [
-            PixelHead(uuid: uuid, size: 48),
+            PixelHead(uuid: uuid, size: 48, skin: skin),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -295,10 +345,16 @@ class _Tag extends StatelessWidget {
 }
 
 class RosterChip extends StatelessWidget {
-  const RosterChip({super.key, required this.uuid, required this.name});
+  const RosterChip({
+    super.key,
+    required this.uuid,
+    required this.name,
+    this.skin,
+  });
 
   final String uuid;
   final String name;
+  final String? skin;
 
   @override
   Widget build(BuildContext context) => Container(
@@ -315,7 +371,7 @@ class RosterChip extends StatelessWidget {
     child: Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        PixelHead(uuid: uuid, size: 24),
+        PixelHead(uuid: uuid, size: 24, skin: skin),
         const SizedBox(width: 6),
         Flexible(child: Text(name)),
         const SizedBox(width: 4),

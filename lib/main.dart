@@ -326,7 +326,8 @@ class _HomeScreenState extends State<_HomeScreen> {
   int? _waitTotal;
   int _waitRemaining = 0;
   String? _joinNotice;
-  Map<String, String> _voicePlayers = {};
+  Map<String, VoicePlayer> _voicePlayers = {};
+  String? _selfSkin;
   final Map<String, _Speaker> _speaking = {};
   final _talkTick = ValueNotifier<int>(0);
   CurrentGroup? _group;
@@ -1082,13 +1083,17 @@ class _HomeScreenState extends State<_HomeScreen> {
         ? [
             for (final player in _voicePlayers.entries)
               if (!_speaking.containsKey(player.key))
-                (player.key, player.value),
+                (player.key, player.value.name, player.value.skin),
           ]
         : [
             for (final member in group.members)
               if (!_speaking.containsKey(member.uuid) &&
                   !(member.self && selfTalking))
-                (member.uuid, member.self ? _l.youLabel : member.name),
+                (
+                  member.uuid,
+                  member.self ? _l.youLabel : member.name,
+                  member.skin ?? _voicePlayers[member.uuid]?.skin,
+                ),
           ];
     final total = group?.members.length ?? _voicePlayers.length;
     return Column(
@@ -1124,6 +1129,12 @@ class _HomeScreenState extends State<_HomeScreen> {
               name: _displayUsername(),
               level: _selfLevel,
               self: true,
+              skin:
+                  _selfSkin ??
+                  group?.members
+                      .where((member) => member.self)
+                      .firstOrNull
+                      ?.skin,
             ),
           ),
         for (final entry in talking.take(_maxSpeakersShown))
@@ -1131,7 +1142,19 @@ class _HomeScreenState extends State<_HomeScreen> {
             padding: const EdgeInsets.only(bottom: 8),
             child: SpeakerCard(
               uuid: entry.key,
-              name: _voicePlayers[entry.key] ?? _l.unknownPlayer,
+              name:
+                  _voicePlayers[entry.key]?.name ??
+                  group?.members
+                      .where((member) => member.uuid == entry.key)
+                      .firstOrNull
+                      ?.name ??
+                  _l.unknownPlayer,
+              skin:
+                  group?.members
+                      .where((member) => member.uuid == entry.key)
+                      .firstOrNull
+                      ?.skin ??
+                  _voicePlayers[entry.key]?.skin,
               level: entry.value.level,
               pan: entry.value.pan,
               gain: entry.value.gain,
@@ -1157,8 +1180,8 @@ class _HomeScreenState extends State<_HomeScreen> {
           spacing: 8,
           runSpacing: 8,
           children: [
-            for (final (uuid, name) in players)
-              RosterChip(uuid: uuid, name: name),
+            for (final (uuid, name, skin) in players)
+              RosterChip(uuid: uuid, name: name, skin: skin),
           ],
         ),
         if (_diagnostics.audioError.isNotEmpty) ...[
@@ -1482,6 +1505,7 @@ class _HomeScreenState extends State<_HomeScreen> {
       _micReady = false;
       _clearSpeakers();
       _voicePlayers = {};
+      _selfSkin = null;
       _group = null;
       ++_micGeneration;
       ++_audioGeneration;
@@ -1703,6 +1727,8 @@ class _HomeScreenState extends State<_HomeScreen> {
         _negotiationTimer?.cancel();
         unawaited(_audio.resetCodecs());
         _clearSpeakers();
+        _voicePlayers = {};
+        _selfSkin = null;
         _group = null;
         _transferring = true;
         _pttActive = false;
@@ -1724,6 +1750,7 @@ class _HomeScreenState extends State<_HomeScreen> {
         ++_micGeneration;
       } else if (type == 'voice_players') {
         _voicePlayers = voicePlayersFromPacket(packet);
+        _selfSkin = skinId(packet['selfSkin']);
       } else if (type == 'groups') {
         _group = currentGroupFromPacket(packet);
       } else if (type == 'chat') {
@@ -2022,6 +2049,10 @@ class _HomeScreenState extends State<_HomeScreen> {
     _joinConfirmationTimer?.cancel();
     _clearWait();
     _clearSpeakers();
+    _voicePlayers = {};
+    _selfSkin = null;
+    _group = null;
+    _selfUuid = null;
     _notificationTransientTimer?.cancel();
   }
 
