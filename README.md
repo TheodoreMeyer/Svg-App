@@ -2,6 +2,12 @@
   <img src="assets/images/icon.png" alt="Svg-App icon" width="96" height="96">
 </p>
 
+<p align="center">
+  <a href="https://github.com/TheodoreMeyer/Svg-App/releases">
+    <img src="https://img.shields.io/github/downloads/TheodoreMeyer/Svg-App/total?logo=github&amp;label=Downloads" alt="GitHub Downloads">
+  </a>
+</p>
+
 # Svg-App
 
 Svg-App is the official Android companion for [SimpleVoice-Geyser](https://github.com/TheodoreMeyer/SimpleVoice-Geyser), bringing voice and server chat to Bedrock players.
