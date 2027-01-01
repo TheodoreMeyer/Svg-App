@@ -1,62 +1,74 @@
 const String svgAppClientType = 'Svg-App';
-const String targetServerVersion = '0.1.5';
-const String baselineTargetServerVersion = '0.1.3';
-const List<String> supportedTargetServerVersions = [
-  targetServerVersion,
-  '0.1.4',
-  baselineTargetServerVersion,
-];
-const String legacyAudioMode = 'legacy';
-const String svgV2AudioMode = 'svg-v2';
+const String targetServerVersion = '0.2.0';
+const String defaultServerBuild = 'svg-app';
+const String websocketSubprotocol = 'svg';
 
-List<String> serverVersionTargets(String? discovered) => [
-  if (supportedTargetServerVersions.contains(discovered)) discovered!,
-  ...supportedTargetServerVersions.where((version) => version != discovered),
-];
-
-final _projectVersion = RegExp(
-  r'''PROJECT_VERSION\s*=\s*["'](\d+\.\d+\.\d+)["']''',
-);
+final _projectVersion = RegExp(r'''PROJECT_VERSION\s*=\s*["']([^"']+)["']''');
+final _buildId = RegExp(r'''BUILD_ID\s*=\s*["']([^"']+)["']''');
 
 String? parseProjectVersion(String html) =>
-    _projectVersion.firstMatch(html)?.group(1);
+    _projectVersion.firstMatch(html)?.group(1)?.trim();
 
-Map<String, Object?> joinPacket({
-  required String username,
-  required String password,
-  String serverVersion = targetServerVersion,
-}) {
-  return {
-    'type': 'join',
-    'username': username.trim(),
-    'password': password,
-    'clientType': {'type': svgAppClientType, 'serverVersion': serverVersion},
-  };
+String? parseBuildId(String html) =>
+    _buildId.firstMatch(html)?.group(1)?.trim();
+
+enum VersionGate { connect, older, newer }
+
+// The server drops everything from the first '#' or '-' before comparing releases.
+List<int>? _majorMinor(String version) {
+  final parts = version.split(RegExp('[#-]')).first.split('.');
+  if (parts.length < 2) return null;
+  final major = int.tryParse(parts[0]);
+  final minor = int.tryParse(parts[1]);
+  return major == null || minor == null ? null : [major, minor];
 }
 
-Map<String, Object?> capabilitiesPacket({
-  bool opusEncoder = false,
-  bool opusDecoder = false,
+VersionGate versionGate(String? discovered) {
+  final found = discovered == null ? null : _majorMinor(discovered);
+  final built = _majorMinor(targetServerVersion)!;
+  if (found == null) return VersionGate.connect;
+  final order = found[0] != built[0]
+      ? found[0].compareTo(built[0])
+      : found[1].compareTo(built[1]);
+  return order < 0
+      ? VersionGate.older
+      : order > 0
+      ? VersionGate.newer
+      : VersionGate.connect;
+}
+
+Map<String, Object?> authBody({
+  required String username,
+  required String password,
+  required String serverVersion,
+  required String serverBuild,
 }) {
   return {
-    'type': 'capabilities',
-    'audio': {
-      'protocols': [legacyAudioMode, if (opusDecoder) svgV2AudioMode],
-      'supportsOpusDecoder': opusDecoder,
-      'secureContext': true,
-      'decoder': {
-        'nativeOpus': opusDecoder,
-        'opusWasm': false,
-        'webCodecs': false,
-      },
-      'micFormats': [if (opusEncoder) 'opus', 'pcm16le'],
+    'username': username.trim(),
+    'password': password,
+    'clientType': {
+      'type': svgAppClientType,
+      'serverVersion': serverVersion,
+      'serverBuild': serverBuild,
     },
   };
 }
 
-String selectedAudioModeFromCapabilitiesAck(Map<String, Object?> packet) {
-  final selectedMode = packet['selectedMode']?.toString();
-  return selectedMode == svgV2AudioMode ? svgV2AudioMode : legacyAudioMode;
+Map<String, Object?> capabilitiesPacket({
+  required String serverVersion,
+  required String serverBuild,
+}) {
+  return {
+    'type': 'capabilities',
+    'serverVersion': serverVersion,
+    'serverBuild': serverBuild,
+    'audio': {
+      'opusMic': true,
+      'supportsOpusDecoder': true,
+      'supportsSenderUuid': true,
+      'secureContext': true,
+    },
+  };
 }
 
 String controlPacketType(Map<String, Object?> packet) {
@@ -67,25 +79,14 @@ String controlPacketMessage(Map<String, Object?> packet) {
   return packet['message']?.toString() ?? packet.toString();
 }
 
-bool isOpusMicrophoneRequired(String message) => const {
-  'opus microphone audio required',
-  'opus microphone audio required.',
-  'opus microphone audio is required',
-  'opus microphone audio is required.',
-  'this server requires opus microphone audio. use an opus-capable client.',
-}.contains(message.trim().toLowerCase());
+bool isFatalServerError(Map<String, Object?> packet) => packet['fatal'] == true;
 
-bool isFatalServerError(Map<String, Object?> packet) {
-  if (packet['fatal'] == true) return true;
-  if (controlPacketType(packet) != 'error') return false;
-  final message = controlPacketMessage(packet).toLowerCase();
-  return const [
-    'bedrock player to join',
-    'use /svg pswd',
-    'access denied:',
-    'timeout',
-    'left the game.',
-  ].any(message.contains);
+bool isWaitingStatusPacket(Map<String, Object?> packet) =>
+    packet['waitingForMinecraft'] == true;
+
+int? waitSeconds(Map<String, Object?> packet) {
+  final seconds = packet['joinTimeoutSeconds'];
+  return seconds is int && seconds > 0 ? seconds : null;
 }
 
 bool isConnectedStatusPacket(Map<String, Object?> packet) {
@@ -96,6 +97,67 @@ bool isConnectedStatusPacket(Map<String, Object?> packet) {
 bool isTransferStatusPacket(Map<String, Object?> packet) {
   return controlPacketType(packet) == 'status' &&
       controlPacketMessage(packet).trim() == 'Changing server';
+}
+
+String? skinId(Object? value) =>
+    value is String && RegExp(r'^[0-9a-f]{16,128}$').hasMatch(value)
+    ? value
+    : null;
+
+class VoicePlayer {
+  const VoicePlayer(this.name, this.skin);
+
+  final String name;
+  final String? skin;
+}
+
+Map<String, VoicePlayer> voicePlayersFromPacket(Map<String, Object?> packet) {
+  final players = packet['players'];
+  if (players is! List) return const {};
+  return {
+    for (final player in players)
+      if (player is Map && player['uuid'] is String && player['name'] is String)
+        (player['uuid'] as String).toLowerCase(): VoicePlayer(
+          player['name'] as String,
+          skinId(player['skin']),
+        ),
+  };
+}
+
+class GroupMember {
+  const GroupMember(this.uuid, this.name, {this.self = false, this.skin});
+
+  final String uuid;
+  final String name;
+  final bool self;
+  final String? skin;
+}
+
+class CurrentGroup {
+  const CurrentGroup(this.name, this.members, {this.hasPassword = false});
+
+  final String name;
+  final bool hasPassword;
+  final List<GroupMember> members;
+}
+
+CurrentGroup? currentGroupFromPacket(Map<String, Object?> packet) {
+  final name = packet['current'];
+  if (name is! String || name.isEmpty) return null;
+  final members = packet['members'];
+  return CurrentGroup(name, [
+    if (members is List)
+      for (final member in members)
+        if (member is Map &&
+            member['uuid'] is String &&
+            member['name'] is String)
+          GroupMember(
+            (member['uuid'] as String).toLowerCase(),
+            member['name'] as String,
+            self: member['self'] == true,
+            skin: skinId(member['skin']),
+          ),
+  ], hasPassword: packet['currentHasPassword'] == true);
 }
 
 Map<String, Object?> chatPacket(String message) {

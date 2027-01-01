@@ -143,6 +143,9 @@ class StoneButton extends StatelessWidget {
   final IconData? icon;
   final bool primary;
 
+  Color get _highlight =>
+      primary ? const Color(0xFF81AA70) : const Color(0xFFAAAAAA);
+
   @override
   Widget build(BuildContext context) => OutlinedButton(
     style: ButtonStyle(
@@ -172,18 +175,8 @@ class StoneButton extends StatelessWidget {
               opacity: 0.15,
             ),
             border: Border(
-              top: BorderSide(
-                color: primary
-                    ? const Color(0xFF81AA70)
-                    : const Color(0xFFAAAAAA),
-                width: 2,
-              ),
-              left: BorderSide(
-                color: primary
-                    ? const Color(0xFF81AA70)
-                    : const Color(0xFFAAAAAA),
-                width: 2,
-              ),
+              top: BorderSide(color: _highlight, width: 2),
+              left: BorderSide(color: _highlight, width: 2),
               right: const BorderSide(color: Color(0xFF333333), width: 2),
               bottom: const BorderSide(color: Color(0xFF333333), width: 2),
             ),

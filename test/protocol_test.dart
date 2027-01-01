@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show WebSocketException;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -125,85 +126,63 @@ void main() {
   });
 
   group('packets', () {
-    test('builds Svg-App join packet for plugin websocket auth', () {
-      final packet = joinPacket(username: 'PlayerName', password: 'secret');
+    test('builds the /auth body with the discovered version and build', () {
+      final body = authBody(
+        username: ' PlayerName ',
+        password: 'secret',
+        serverVersion: '0.2.0-SNAPSHOT',
+        serverBuild: 'abc123',
+      );
 
-      expect(packet, {
-        'type': 'join',
+      expect(body, {
         'username': 'PlayerName',
         'password': 'secret',
-        'clientType': {'type': svgAppClientType, 'serverVersion': '0.1.5'},
-      });
-      expect(packet.containsKey('client'), false);
-      expect(packet.containsKey('build'), false);
-      expect(packet.containsKey('serverBuild'), false);
-    });
-
-    test('lists supported Android-aware plugin targets in fallback order', () {
-      expect(supportedTargetServerVersions, ['0.1.5', '0.1.4', '0.1.3']);
-    });
-
-    test('builds conservative legacy capabilities packet', () {
-      expect(capabilitiesPacket(), {
-        'type': 'capabilities',
-        'audio': {
-          'protocols': [legacyAudioMode],
-          'supportsOpusDecoder': false,
-          'micFormats': ['pcm16le'],
-          'secureContext': true,
-          'decoder': {
-            'nativeOpus': false,
-            'opusWasm': false,
-            'webCodecs': false,
-          },
+        'clientType': {
+          'type': 'Svg-App',
+          'serverVersion': '0.2.0-SNAPSHOT',
+          'serverBuild': 'abc123',
         },
       });
+      expect(body.containsKey('type'), false);
     });
 
-    test('parses capabilities ack selected mode with legacy fallback', () {
-      expect(
-        selectedAudioModeFromCapabilitiesAck({
-          'type': 'capabilities_ack',
-          'selectedMode': 'legacy',
-        }),
-        legacyAudioMode,
+    test('builds the Opus-only capabilities packet', () {
+      final packet = capabilitiesPacket(
+        serverVersion: '0.2.0',
+        serverBuild: 'abc123',
       );
-      expect(
-        selectedAudioModeFromCapabilitiesAck({
-          'type': 'capabilities_ack',
-          'selectedMode': 'svg-v2',
-        }),
-        svgV2AudioMode,
-      );
-      expect(
-        selectedAudioModeFromCapabilitiesAck({'type': 'capabilities_ack'}),
-        legacyAudioMode,
-      );
-      expect(
-        selectedAudioModeFromCapabilitiesAck({
-          'type': 'capabilities_ack',
-          'selectedMode': 'opus',
-        }),
-        legacyAudioMode,
-      );
+      final audio = packet['audio'] as Map<String, Object?>;
+
+      expect(packet['type'], 'capabilities');
+      expect(packet['serverVersion'], '0.2.0');
+      expect(packet['serverBuild'], 'abc123');
+      expect(audio['opusMic'], true);
+      expect(audio['supportsOpusDecoder'], true);
+      expect(audio['supportsSenderUuid'], true);
+      expect(audio.containsKey('protocols'), false);
+      expect(audio.containsKey('micFormats'), false);
     });
 
-    test('advertises native encoding independently of receive decoding', () {
-      final encodeOnly = capabilitiesPacket(opusEncoder: true)['audio'] as Map;
-      expect(encodeOnly['protocols'], ['legacy']);
-      expect(encodeOnly['supportsOpusDecoder'], false);
-      expect(encodeOnly['micFormats'], ['opus', 'pcm16le']);
-      final decodeOnly = capabilitiesPacket(opusDecoder: true)['audio'] as Map;
-      expect(decodeOnly['protocols'], ['legacy', 'svg-v2']);
-      expect(decodeOnly['supportsOpusDecoder'], true);
-      expect(decodeOnly['micFormats'], ['pcm16le']);
-      expect((decodeOnly['decoder'] as Map)['nativeOpus'], true);
+    test('reads the full PROJECT_VERSION and BUILD_ID values', () {
+      const page =
+          '<script>window.PROJECT_VERSION = "0.2.0-SNAPSHOT";\n'
+          "window.BUILD_ID = '6b6e13e';</script>";
+
+      expect(parseProjectVersion(page), '0.2.0-SNAPSHOT');
+      expect(parseBuildId(page), '6b6e13e');
+      expect(parseProjectVersion('<html/>'), isNull);
     });
 
-    test('only recognized Opus policy messages are localized', () {
-      expect(isOpusMicrophoneRequired('Opus microphone audio is required.'), true);
-      expect(isOpusMicrophoneRequired('This server requires Opus microphone audio. Use an Opus-capable client.'), true);
-      expect(isOpusMicrophoneRequired('Custom Opus microphone maintenance message'), false);
+    test('gates the server version by major and minor', () {
+      for (final version in [null, '0.2.0', '0.2.9', '0.2.0-SNAPSHOT', 'x']) {
+        expect(versionGate(version), VersionGate.connect, reason: '$version');
+      }
+      for (final version in ['0.1.5', '0.1.0', '0.1.9#abc']) {
+        expect(versionGate(version), VersionGate.older, reason: version);
+      }
+      for (final version in ['0.3.0', '1.0.0', '0.10.0']) {
+        expect(versionGate(version), VersionGate.newer, reason: version);
+      }
     });
 
     test('normalizes control packet types and detects connected status', () {
@@ -218,6 +197,69 @@ void main() {
       expect(isConnectedStatusPacket({'type': 'chat', 'message': 'hi'}), false);
     });
 
+    test('only the fatal flag makes an error fatal', () {
+      expect(isFatalServerError({'type': 'error', 'fatal': true}), true);
+      expect(
+        isFatalServerError({
+          'type': 'error',
+          'message': 'Access Denied: Please remove the Simple Voice Chat mod.',
+          'fatal': false,
+        }),
+        false,
+      );
+      expect(
+        isFatalServerError({'type': 'status', 'message': 'timeout'}),
+        false,
+      );
+    });
+
+    test('reads wait statuses by flag, not by text', () {
+      final waiting = {
+        'type': 'status',
+        'message': 'Waiting for voice chat... (60s)',
+        'waitingForMinecraft': true,
+        'joinTimeoutSeconds': 60,
+      };
+
+      expect(isWaitingStatusPacket(waiting), true);
+      expect(waitSeconds(waiting), 60);
+      expect(
+        isWaitingStatusPacket({'type': 'status', 'message': 'Waiting'}),
+        false,
+      );
+      expect(waitSeconds({'joinTimeoutSeconds': 0}), isNull);
+    });
+
+    test('reads the voice player roster and ignores malformed entries', () {
+      final players = voicePlayersFromPacket({
+        'type': 'voice_players',
+        'players': [
+          {
+            'uuid': 'AAAAAAAA-0000-0000-0000-000000000001',
+            'name': 'Steve',
+            'skin': '1234567890abcdef',
+          },
+          {'uuid': 'x'},
+          'junk',
+        ],
+      });
+      expect(players.keys.single, 'aaaaaaaa-0000-0000-0000-000000000001');
+      expect(players.values.single.name, 'Steve');
+      expect(players.values.single.skin, '1234567890abcdef');
+      expect(voicePlayersFromPacket({'type': 'voice_players'}), isEmpty);
+      expect(skinId('1234567890abcdef'), '1234567890abcdef');
+      for (final invalid in [
+        null,
+        '',
+        'ABCDEF0123456789',
+        'abcdef',
+        'https://example.com/texture/1234567890abcdef',
+        'a' * 129,
+      ]) {
+        expect(skinId(invalid), isNull);
+      }
+    });
+
     test('trims and rejects empty chat messages', () {
       expect(normalizeChatMessage('  hello  '), 'hello');
       expect(normalizeChatMessage('   '), isNull);
@@ -225,520 +267,251 @@ void main() {
   });
 
   group('simple voice client', () {
-    test('installs websocket listener before sending join packet', () async {
-      final socket = _FakeVoiceWebSocket();
-      final client = SimpleVoiceClient(
-        Uri.parse('ws://voice.example.com/ws'),
-        connector: (_) async => socket,
-      );
+    test(
+      'logs in over /auth, then opens the websocket with the ticket',
+      () async {
+        final h = _Harness();
+        final client = h.client();
 
-      await client.connect(
-        username: 'PlayerName',
-        password: 'secret',
-        onControlPacket: (_) {},
-        onAudioFrame: (_) {},
-        onClosed: (code, reason) {
-          throw StateError('Unexpected close: $code $reason');
-        },
-      );
+        await h.connect(client);
 
-      expect(socket.calls.take(2).toList(), ['listen', 'add']);
-      final sentJoin = _sentJoin(socket);
-      final clientType = sentJoin['clientType'] as Map<String, Object?>;
-      expect(sentJoin['type'], 'join');
-      expect(clientType['type'], svgAppClientType);
-      expect(clientType['serverVersion'], targetServerVersion);
-      expect(sentJoin.containsKey('client'), false);
+        expect(
+          h.authUris.single.toString(),
+          'http://voice.example.com/svg/auth',
+        );
+        expect(h.authBodies.single['username'], 'PlayerName');
+        expect(h.protocols.single, ['svg', 'ticket-1']);
+        expect(h.socket.sent, isEmpty);
+      },
+    );
+
+    test('forwards the login rejection and opens no websocket', () async {
+      final h = _Harness(authError: const AuthRejected(401, 'Access Denied.'));
+
+      await expectLater(
+        h.connect(h.client()),
+        throwsA(isA<AuthRejected>().having((e) => e.status, 'status', 401)),
+      );
+      expect(h.protocols, isEmpty);
     });
 
-    test(
-      'retries baseline target after initial protocol unsupported close',
-      () async {
-        final sockets = [_FakeVoiceWebSocket(), _FakeVoiceWebSocket()];
-        var connects = 0;
-        final closed = <String>[];
-        final client = SimpleVoiceClient(
-          Uri.parse('ws://voice.example.com/ws'),
-          connector: (_) async => sockets[connects++],
-        );
+    test('retries a rejected upgrade once with a fresh ticket', () async {
+      final h = _Harness(upgradeFailures: 1);
+      var attempts = 0;
 
-        await client.connect(
-          username: 'PlayerName',
-          password: 'secret',
-          onControlPacket: (_) {},
-          onAudioFrame: (_) {},
-          onClosed: (code, reason) => closed.add('$code $reason'),
-        );
+      await h.connect(h.client(), onJoinAttempt: () => attempts++);
 
-        var clientType =
-            _sentJoin(sockets[0])['clientType'] as Map<String, Object?>;
-        expect(clientType['serverVersion'], '0.1.5');
+      expect(h.protocols, [
+        ['svg', 'ticket-1'],
+        ['svg', 'ticket-2'],
+      ]);
+      expect(attempts, 2);
+    });
 
-        await sockets[0].finish(
-          code: outdatedClientCloseCode,
-          reason: appProtocolUnsupportedReason,
-        );
-        await Future<void>.delayed(Duration.zero);
+    test('shows the error after a second rejected upgrade', () async {
+      final h = _Harness(upgradeFailures: 2);
 
-        expect(connects, 2);
-        clientType =
-            _sentJoin(sockets[1])['clientType'] as Map<String, Object?>;
-        expect(clientType['serverVersion'], '0.1.4');
-        expect(closed, isEmpty);
-      },
-    );
-
-    test(
-      'suppresses retryable unsupported-version error before fallback',
-      () async {
-        final sockets = [_FakeVoiceWebSocket(), _FakeVoiceWebSocket()];
-        final packets = <Map<String, Object?>>[];
-        final closed = <String>[];
-        var connects = 0;
-        final client = SimpleVoiceClient(
-          Uri.parse('ws://voice.example.com/ws'),
-          connector: (_) async => sockets[connects++],
-        );
-
-        await client.connect(
-          username: 'PlayerName',
-          password: 'secret',
-          onControlPacket: packets.add,
-          onAudioFrame: (_) {},
-          onClosed: (code, reason) => closed.add('$code $reason'),
-        );
-
-        sockets[0].emit(
-          jsonEncode({
-            'type': 'error',
-            'message': appProtocolUnsupportedMessage,
-          }),
-        );
-        await Future<void>.delayed(Duration.zero);
-        await sockets[0].finish(
-          code: outdatedClientCloseCode,
-          reason: ' $appProtocolUnsupportedReason ',
-        );
-        await Future<void>.delayed(Duration.zero);
-
-        final clientType =
-            _sentJoin(sockets[1])['clientType'] as Map<String, Object?>;
-        expect(connects, 2);
-        expect(clientType['serverVersion'], '0.1.4');
-        expect(packets, isEmpty);
-        expect(closed, isEmpty);
-      },
-    );
-
-    test(
-      'forwards final unsupported-version error after fallback is exhausted',
-      () async {
-        final sockets = List.generate(3, (_) => _FakeVoiceWebSocket());
-        final packets = <Map<String, Object?>>[];
-        final closed = <String>[];
-        var connects = 0;
-        final client = SimpleVoiceClient(
-          Uri.parse('ws://voice.example.com/ws'),
-          connector: (_) async => sockets[connects++],
-        );
-
-        await client.connect(
-          username: 'PlayerName',
-          password: 'secret',
-          onControlPacket: packets.add,
-          onAudioFrame: (_) {},
-          onClosed: (code, reason) => closed.add('$code $reason'),
-        );
-        await sockets[0].finish(
-          code: outdatedClientCloseCode,
-          reason: appProtocolUnsupportedReason,
-        );
-        await Future<void>.delayed(Duration.zero);
-
-        await sockets[1].finish(
-          code: outdatedClientCloseCode,
-          reason: appProtocolUnsupportedReason,
-        );
-        await Future<void>.delayed(Duration.zero);
-        expect(
-          (_sentJoin(sockets[2])['clientType'] as Map)['serverVersion'],
-          '0.1.3',
-        );
-        sockets[2].emit(
-          jsonEncode({
-            'type': 'error',
-            'message': appProtocolUnsupportedMessage,
-          }),
-        );
-        await Future<void>.delayed(Duration.zero);
-        await sockets[2].finish(
-          code: outdatedClientCloseCode,
-          reason: appProtocolUnsupportedReason,
-        );
-        await Future<void>.delayed(Duration.zero);
-
-        expect(connects, 3);
-        expect(packets.single['message'], appProtocolUnsupportedMessage);
-        expect(closed, [
-          '$outdatedClientCloseCode $appProtocolUnsupportedReason',
-        ]);
-      },
-    );
-
-    for (var targetIndex = 0; targetIndex < 3; targetIndex++) {
-      test(
-        'authenticates target ${supportedTargetServerVersions[targetIndex]} without an update error',
-        () async {
-          final sockets = List.generate(3, (_) => _FakeVoiceWebSocket());
-          var connects = 0;
-          final packets = <Map<String, Object?>>[];
-          final client = SimpleVoiceClient(
-            Uri.parse('ws://example/ws'),
-            connector: (_) async => sockets[connects++],
-          );
-          await client.connect(
-            username: 'player',
-            password: 'secret',
-            onControlPacket: packets.add,
-            onAudioFrame: (_) {},
-            onClosed: (_, _) => fail('Supported target closed'),
-          );
-          client.sendCapabilities();
-          for (var index = 0; index < targetIndex; index++) {
-            sockets[index].emit(
-              jsonEncode({
-                'type': 'error',
-                'message': appProtocolUnsupportedMessage,
-              }),
-            );
-            await Future<void>.delayed(Duration.zero);
-            await sockets[index].finish(
-              code: 4008,
-              reason: appProtocolUnsupportedReason,
-            );
-            await Future<void>.delayed(Duration.zero);
-            client.sendCapabilities();
-            expect(packets, isEmpty);
-          }
-          sockets[targetIndex].emit(
-            jsonEncode({'type': 'status', 'message': 'Connected as player.'}),
-          );
-          await Future<void>.delayed(Duration.zero);
-          client.sendCapabilities();
-          client.sendMicPacket(Uint8List(1920));
-          expect(packets.single['type'], 'status');
-          expect(connects, targetIndex + 1);
-          expect(
-            (_sentJoin(sockets[targetIndex])['clientType']
-                as Map)['serverVersion'],
-            supportedTargetServerVersions[targetIndex],
-          );
-          expect(sockets[targetIndex].sent.length, 3);
-          for (var index = 0; index < targetIndex; index++) {
-            expect(sockets[index].sent.length, 1);
-          }
-          await client.disconnect();
-        },
+      await expectLater(
+        h.connect(h.client()),
+        throwsA(isA<WebSocketException>()),
       );
-    }
+      expect(h.authBodies.length, 2);
+    });
 
-    test('does not retry non-compatibility auth close', () async {
-      final socket = _FakeVoiceWebSocket();
-      var connects = 0;
+    test('does not retry other connection failures', () async {
+      final h = _Harness(upgradeFailures: 1, failureText: 'Connection refused');
+
+      await expectLater(
+        h.connect(h.client()),
+        throwsA(isA<WebSocketException>()),
+      );
+      expect(h.authBodies.length, 1);
+    });
+
+    test('forwards a close without retrying', () async {
+      final h = _Harness();
       final closed = <String>[];
-      final client = SimpleVoiceClient(
-        Uri.parse('ws://voice.example.com/ws'),
-        connector: (_) async {
-          connects++;
-          return socket;
-        },
-      );
-
-      await client.connect(
-        username: 'PlayerName',
-        password: 'secret',
-        onControlPacket: (_) {},
-        onAudioFrame: (_) {},
+      await h.connect(
+        h.client(),
         onClosed: (code, reason) => closed.add('$code $reason'),
       );
 
-      await socket.finish(code: 4005, reason: 'invalid_client_info');
+      await h.socket.finish(code: 4008, reason: 'update_required');
 
-      expect(connects, 1);
-      expect(closed, ['4005 invalid_client_info']);
+      expect(closed, ['4008 update_required']);
+      expect(h.authBodies.length, 1);
     });
 
-    test('each attempt rearms the deadline callback', () async {
-      final sockets = List.generate(3, (_) => _FakeVoiceWebSocket());
-      var connects = 0;
-      var attempts = 0;
-      final client = SimpleVoiceClient(
-        Uri.parse('ws://example/ws'),
-        connector: (_) async => sockets[connects++],
-      );
-      await client.connect(
-        username: 'player',
-        password: 'secret',
-        onControlPacket: (_) {},
-        onAudioFrame: (_) {},
-        onClosed: (_, _) {},
-        onJoinAttempt: () => attempts++,
-      );
-      for (var index = 0; index < 2; index++) {
-        await sockets[index].finish(
-          code: 4008,
-          reason: appProtocolUnsupportedReason,
-        );
-        await Future<void>.delayed(Duration.zero);
-      }
-      expect(attempts, 3);
-      expect(connects, 3);
+    test('cancelling during login never opens the websocket', () async {
+      final pending = Completer<String>();
+      final h = _Harness(authResult: pending.future);
+      final client = h.client();
+      final connecting = h.connect(client);
       await client.disconnect();
-    });
-
-    test('cancellation closes a late socket without joining', () async {
-      final pending = Completer<VoiceWebSocket>();
-      final socket = _FakeVoiceWebSocket();
-      final client = SimpleVoiceClient(
-        Uri.parse('ws://example/ws'),
-        connector: (_) => pending.future,
-      );
-      final connecting = client.connect(
-        username: 'player',
-        password: 'secret',
-        onControlPacket: (_) => fail('Late packet'),
-        onAudioFrame: (_) {},
-        onClosed: (_, _) => fail('Late close'),
-      );
-      await client.disconnect();
-      pending.complete(socket);
+      pending.complete('late-ticket');
       await connecting;
-      expect(socket.sent, isEmpty);
-      expect(socket.calls, isEmpty);
+
+      expect(h.protocols, isEmpty);
+    });
+
+    test('cancellation closes a late socket without sending', () async {
+      final pending = Completer<VoiceWebSocket>();
+      final h = _Harness(socketResult: pending.future);
+      final client = h.client();
+      final connecting = h.connect(client);
+      await Future<void>.delayed(Duration.zero);
+      await client.disconnect();
+      pending.complete(h.socket);
+      await connecting;
+
+      expect(h.socket.sent, isEmpty);
+      expect(h.socket.calls, isEmpty);
+    });
+
+    test('sends capabilities once, only after Connected as', () async {
+      final h = _Harness();
+      final client = h.client();
+      await h.connect(client, version: '0.2.3', build: 'b1');
+
+      client.sendCapabilities();
+      expect(h.socket.sent, isEmpty);
+      h.socket.emit(
+        jsonEncode({'type': 'status', 'message': 'Connected as PlayerName.'}),
+      );
+      await Future<void>.delayed(Duration.zero);
+      client.sendCapabilities();
+      client.sendCapabilities();
+
+      expect(h.socket.sent.length, 1);
+      expect(
+        jsonDecode(h.socket.sent.single as String),
+        capabilitiesPacket(serverVersion: '0.2.3', serverBuild: 'b1'),
+      );
     });
 
     test(
       'transfer gates transmission and does not resend capabilities',
       () async {
-        final socket = _FakeVoiceWebSocket();
-        final client = SimpleVoiceClient(
-          Uri.parse('ws://example/ws'),
-          connector: (_) async => socket,
-        );
-        await client.connect(
-          username: 'player',
-          password: 'secret',
-          onControlPacket: (_) {},
-          onAudioFrame: (_) {},
-          onClosed: (_, _) {},
-        );
-        client.sendCapabilities();
+        final h = _Harness();
+        final client = h.client();
+        await h.connect(client);
         client.sendChat('before auth');
-        client.sendMicPacket(Uint8List(1920));
-        expect(socket.sent.length, 1);
-        socket.emit(
+        client.sendMicPacket(Uint8List(10));
+        expect(h.socket.sent, isEmpty);
+        h.socket.emit(
           jsonEncode({'type': 'status', 'message': 'Connected as player.'}),
         );
         await Future<void>.delayed(Duration.zero);
         client.sendCapabilities();
-        client.sendCapabilities();
         client.sendChat('first backend');
-        expect(socket.sent.length, 3);
-        socket.emit(
+        expect(h.socket.sent.length, 2);
+        h.socket.emit(
           jsonEncode({'type': 'status', 'message': 'Changing server'}),
         );
         await Future<void>.delayed(Duration.zero);
         client.sendChat('during transfer');
-        client.sendMicPacket(Uint8List(1920));
-        expect(socket.sent.length, 3);
-        socket.emit(
+        client.sendMicPacket(Uint8List(10));
+        expect(h.socket.sent.length, 2);
+        h.socket.emit(
           jsonEncode({'type': 'status', 'message': 'Connected as player.'}),
         );
         await Future<void>.delayed(Duration.zero);
         client.sendCapabilities();
         client.sendChat('second backend');
-        client.sendMicPacket(Uint8List(1920));
-        expect(socket.sent.length, 5);
+        client.sendMicPacket(Uint8List(10));
+        expect(h.socket.sent.length, 4);
         await client.disconnect();
       },
     );
-
-    for (final scenario in [
-      'authenticated',
-      'wrong reason',
-      'wrong code',
-      'manual',
-    ]) {
-      test('excludes compatibility retry: $scenario', () async {
-        final socket = _FakeVoiceWebSocket();
-        var connects = 0;
-        final packets = <Map<String, Object?>>[];
-        final client = SimpleVoiceClient(
-          Uri.parse('ws://example/ws'),
-          connector: (_) async {
-            connects++;
-            return socket;
-          },
-        );
-        await client.connect(
-          username: 'player',
-          password: 'secret',
-          onControlPacket: packets.add,
-          onAudioFrame: (_) {},
-          onClosed: (_, _) {},
-        );
-        if (scenario == 'authenticated') {
-          socket.emit(
-            jsonEncode({'type': 'status', 'message': 'Connected as player.'}),
-          );
-          await Future<void>.delayed(Duration.zero);
-          socket.emit(
-            jsonEncode({
-              'type': 'error',
-              'message': appProtocolUnsupportedMessage,
-            }),
-          );
-          await Future<void>.delayed(Duration.zero);
-          expect(packets.last['type'], 'error');
-        }
-        if (scenario == 'manual') {
-          await client.disconnect();
-        } else {
-          await socket.finish(
-            code: scenario == 'wrong code' ? 4005 : 4008,
-            reason: scenario == 'wrong reason'
-                ? 'different'
-                : appProtocolUnsupportedReason,
-          );
-        }
-        await Future<void>.delayed(Duration.zero);
-        expect(connects, 1);
-      });
-    }
-
-    test('keeps capabilities after successful auth without fallback', () async {
-      final socket = _FakeVoiceWebSocket();
-      final packets = <Map<String, Object?>>[];
-      final client = SimpleVoiceClient(
-        Uri.parse('ws://voice.example.com/ws'),
-        connector: (_) async => socket,
-      );
-
-      await client.connect(
-        username: 'PlayerName',
-        password: 'secret',
-        onControlPacket: packets.add,
-        onAudioFrame: (_) {},
-        onClosed: (code, reason) {
-          throw StateError('Unexpected close: $code $reason');
-        },
-      );
-
-      socket.emit(
-        jsonEncode({'type': 'status', 'message': 'Connected as PlayerName.'}),
-      );
-      await Future<void>.delayed(Duration.zero);
-      client.sendCapabilities();
-
-      expect(packets.single['type'], 'status');
-      expect(socket.sent.length, 2);
-      expect(_sentJoin(socket)['type'], 'join');
-      expect(jsonDecode(socket.sent.last as String), capabilitiesPacket());
-    });
   });
 
-  group('server version discovery', () {
-    test('reads PROJECT_VERSION from the web root next to /ws', () async {
+  group('server page discovery', () {
+    test('reads version and build from the page next to /ws', () async {
       Uri? requested;
-      final version = await discoverServerVersion(
+      final info = await discoverServerInfo(
         Uri.parse('wss://example.com:8443/svg/ws'),
         fetchPage: (uri) async {
           requested = uri;
-          return '<script>window.PROJECT_VERSION = "0.1.4";</script>';
+          return '<script>window.PROJECT_VERSION = "0.2.0";'
+              'window.BUILD_ID = "6b6e13e";</script>';
         },
       );
 
       expect(requested.toString(), 'https://example.com:8443/svg/');
-      expect(version, '0.1.4');
+      expect(info, (version: '0.2.0', build: '6b6e13e'));
     });
 
-    test('returns null when the page is missing, unparseable or throws', () async {
-      final uri = Uri.parse('ws://example.com/ws');
-      expect(await discoverServerVersion(uri, fetchPage: (_) async => null), null);
+    test(
+      'returns nothing when the page is missing, unparseable or throws',
+      () async {
+        final uri = Uri.parse('ws://example.com/ws');
+        const none = (version: null, build: null);
+        expect(
+          await discoverServerInfo(uri, fetchPage: (_) async => null),
+          none,
+        );
+        expect(
+          await discoverServerInfo(uri, fetchPage: (_) async => '<html/>'),
+          none,
+        );
+        expect(
+          await discoverServerInfo(uri, fetchPage: (_) async => throw 'boom'),
+          none,
+        );
+      },
+    );
+
+    test('builds auth and config urls from the websocket url', () {
       expect(
-        await discoverServerVersion(uri, fetchPage: (_) async => '<html/>'),
-        null,
+        httpUriFor(Uri.parse('wss://example.com/svg/ws'), 'auth').toString(),
+        'https://example.com/svg/auth',
       );
       expect(
-        await discoverServerVersion(uri, fetchPage: (_) async => throw 'boom'),
-        null,
+        httpUriFor(
+          Uri.parse('ws://10.0.0.2:8080/ws'),
+          'svg-web-config.json',
+        ).toString(),
+        'http://10.0.0.2:8080/svg-web-config.json',
       );
     });
+
+    test(
+      'reads authType from the web config and defaults to password',
+      () async {
+        final uri = Uri.parse('ws://example.com/ws');
+        Future<String> read(String? body) =>
+            fetchAuthType(uri, fetchConfig: (_) async => body);
+
+        expect(await read('{"authType":"token"}'), 'token');
+        expect(await read('{"authType":"both"}'), 'both');
+        expect(await read('{"authType":"password"}'), 'password');
+        expect(await read('{"authType":"other"}'), 'password');
+        expect(await read('not json'), 'password');
+        expect(await read(null), 'password');
+        expect(
+          await fetchAuthType(uri, fetchConfig: (_) async => throw 'boom'),
+          'password',
+        );
+      },
+    );
 
     test('recognizes lookup and unreachable failures but not a refusal', () {
-      expect(isNetworkDownError("SocketException: Failed host lookup: 'a'"), true);
       expect(
-        isNetworkDownError('SocketException: Connection failed (OS Error: Network is unreachable, errno = 101)'),
+        isNetworkDownError("SocketException: Failed host lookup: 'a'"),
         true,
       );
       expect(
-        isNetworkDownError('SocketException: Connection refused (OS Error: Connection refused, errno = 111)'),
-        false,
-      );
-    });
-
-    test('orders targets with the discovered version first', () {
-      expect(serverVersionTargets('0.1.3'), ['0.1.3', '0.1.5', '0.1.4']);
-      expect(serverVersionTargets('0.1.6'), ['0.1.5', '0.1.4', '0.1.3']);
-      expect(serverVersionTargets(null), ['0.1.5', '0.1.4', '0.1.3']);
-    });
-
-    test('joins with the discovered version and still advances on 4008', () async {
-      final sockets = [_FakeVoiceWebSocket(), _FakeVoiceWebSocket()];
-      var connects = 0;
-      final client = SimpleVoiceClient(
-        Uri.parse('ws://voice.example.com/ws'),
-        connector: (_) async => sockets[connects++],
-      );
-
-      await client.connect(
-        username: 'PlayerName',
-        password: 'secret',
-        discoveredVersion: '0.1.3',
-        onControlPacket: (_) {},
-        onAudioFrame: (_) {},
-        onClosed: (_, _) {},
-      );
-      expect(
-        (_sentJoin(sockets[0])['clientType'] as Map)['serverVersion'],
-        '0.1.3',
-      );
-
-      await sockets[0].finish(
-        code: outdatedClientCloseCode,
-        reason: appProtocolUnsupportedReason,
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(
-        (_sentJoin(sockets[1])['clientType'] as Map)['serverVersion'],
-        '0.1.5',
-      );
-    });
-
-    test('treats fatal flags and known fatal texts as non-retryable', () {
-      expect(isFatalServerError({'type': 'error', 'fatal': true}), true);
-      expect(
-        isFatalServerError({
-          'type': 'error',
-          'message': 'Timeout: You didn’t join the server in time.',
-        }),
+        isNetworkDownError(
+          'SocketException: Connection failed (OS Error: Network is unreachable, errno = 101)',
+        ),
         true,
       );
       expect(
-        isFatalServerError({'type': 'error', 'message': 'Invalid capabilities payload.'}),
+        isNetworkDownError(
+          'SocketException: Connection refused (OS Error: Connection refused, errno = 111)',
+        ),
         false,
       );
-      expect(isFatalServerError({'type': 'status', 'message': 'timeout'}), false);
     });
   });
 
@@ -747,11 +520,14 @@ void main() {
       expect(shouldReconnect(closeCode: 1001, attempts: 0), true);
     });
 
-    test('blocks auth, fatal, shutdown, and outdated reconnects', () {
-      for (final code in [4001, 4003, 4004, 4005, 4006, 4008]) {
-        expect(shouldReconnect(closeCode: code, attempts: 0), false);
-      }
-    });
+    test(
+      'blocks auth, wait expiry, fatal, shutdown and outdated reconnects',
+      () {
+        for (final code in [4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008]) {
+          expect(shouldReconnect(closeCode: code, attempts: 0), false);
+        }
+      },
+    );
 
     test('stops after five attempts', () {
       expect(shouldReconnect(closeCode: 1001, attempts: 5), false);
@@ -759,53 +535,168 @@ void main() {
   });
 
   group('svg-v2 parser', () {
-    test('parses a pcm16le svg-v2 frame', () {
-      final payload = Uint8List.fromList([0, 0, 255, 127]);
-      final bytes = BytesBuilder()
-        ..add([0x53, 0x56, 2, 0])
-        ..add(_u32(7))
-        ..add(_i16(0))
-        ..add(_u16(32767))
-        ..add(_u16(48000))
-        ..add([1, 2])
-        ..add(_u32(payload.length))
-        ..add(payload);
+    test('parses an Opus frame', () {
+      final payload = Uint8List.fromList([1, 2, 3, 4]);
 
-      final frame = SvgV2Frame.parse(bytes.toBytes());
+      final frame = SvgV2Frame.parse(_frame(payload, sequence: 7));
 
       expect(frame.sequence, 7);
-      expect(frame.codec, SvgV2Codec.pcm16le);
       expect(frame.payload, payload);
+      expect(frame.senderUuid, isNull);
+    });
+
+    test('skips the sender uuid when the flag is set', () {
+      final payload = Uint8List.fromList([9, 8, 7]);
+      final uuid = List<int>.generate(16, (i) => i + 1);
+
+      final frame = SvgV2Frame.parse(_frame(payload, flags: 0x08, uuid: uuid));
+
+      expect(frame.payload, payload);
+      expect(frame.senderUuid, '01020304-0506-0708-090a-0b0c0d0e0f10');
+    });
+
+    test('accepts an empty payload with a sender as an end-of-talk marker', () {
+      final frame = SvgV2Frame.parse(
+        _frame(Uint8List(0), flags: 0x08, uuid: List<int>.filled(16, 0xAB)),
+      );
+
+      expect(frame.payload, isEmpty);
+      expect(frame.senderUuid, 'abababab-abab-abab-abab-abababababab');
     });
 
     test('rejects short frames and invalid payload length', () {
       expect(() => SvgV2Frame.parse(Uint8List(4)), throwsFormatException);
 
-      final bad = BytesBuilder()
-        ..add([0x53, 0x56, 2, 0])
-        ..add(_u32(1))
-        ..add(_i16(0))
-        ..add(_u16(1))
-        ..add(_u16(48000))
-        ..add([1, 2])
-        ..add(_u32(99));
-
-      expect(() => SvgV2Frame.parse(bad.toBytes()), throwsFormatException);
+      final bad = _frame(Uint8List(2)).sublist(0, 21);
+      expect(() => SvgV2Frame.parse(bad), throwsFormatException);
     });
 
-    test('rejects unknown codec', () {
-      final bytes = BytesBuilder()
-        ..add([0x53, 0x56, 2, 0])
-        ..add(_u32(1))
-        ..add(_i16(0))
-        ..add(_u16(1))
-        ..add(_u16(48000))
-        ..add([1, 9])
-        ..add(_u32(0));
+    test('rejects a missing sender uuid when the flag promises one', () {
+      expect(
+        () => SvgV2Frame.parse(_frame(Uint8List(3), flags: 0x08)),
+        throwsFormatException,
+      );
+    });
 
-      expect(() => SvgV2Frame.parse(bytes.toBytes()), throwsFormatException);
+    test('rejects the removed PCM codec and unknown codecs', () {
+      expect(
+        () => SvgV2Frame.parse(_frame(Uint8List(4), codec: 2)),
+        throwsFormatException,
+      );
+      expect(
+        () => SvgV2Frame.parse(_frame(Uint8List(4), codec: 9)),
+        throwsFormatException,
+      );
     });
   });
+
+  group('groups packet', () {
+    test('reads the current group, its members and who is you', () {
+      final group = currentGroupFromPacket({
+        'type': 'groups',
+        'groups': [
+          {'name': 'Party', 'type': 'OPEN', 'hasPassword': true},
+        ],
+        'current': 'Party',
+        'members': [
+          {'uuid': 'ABC', 'name': 'Alex', 'self': true},
+          {'uuid': 'def', 'name': 'Steve', 'self': false},
+          {'name': 'no uuid'},
+        ],
+        'currentType': 'OPEN',
+        'currentHasPassword': true,
+      })!;
+      expect(group.name, 'Party');
+      expect(group.hasPassword, isTrue);
+      expect(group.members.map((m) => (m.uuid, m.name, m.self)), [
+        ('abc', 'Alex', true),
+        ('def', 'Steve', false),
+      ]);
+    });
+
+    test('no current group means the open channel', () {
+      expect(
+        currentGroupFromPacket({'type': 'groups', 'current': null}),
+        isNull,
+      );
+    });
+  });
+}
+
+class _Harness {
+  _Harness({
+    this.authError,
+    this.authResult,
+    this.socketResult,
+    this.upgradeFailures = 0,
+    this.failureText = 'Connection to x was not upgraded to websocket',
+  });
+
+  final Object? authError;
+  final Future<String>? authResult;
+  final Future<VoiceWebSocket>? socketResult;
+  final int upgradeFailures;
+  final String failureText;
+  final socket = _FakeVoiceWebSocket();
+  final authUris = <Uri>[];
+  final authBodies = <Map<String, Object?>>[];
+  final protocols = <List<String>>[];
+  var _failures = 0;
+
+  SimpleVoiceClient client() => SimpleVoiceClient(
+    Uri.parse('ws://voice.example.com/svg/ws'),
+    authRequester: (uri, body) {
+      authUris.add(uri);
+      authBodies.add(body);
+      if (authError != null) return Future.error(authError!);
+      return authResult ?? Future.value('ticket-${authBodies.length}');
+    },
+    connector: (uri, offered) async {
+      protocols.add(offered);
+      if (_failures < upgradeFailures) {
+        _failures++;
+        throw WebSocketException(failureText);
+      }
+      return socketResult ?? socket;
+    },
+  );
+
+  Future<void> connect(
+    SimpleVoiceClient client, {
+    void Function()? onJoinAttempt,
+    void Function(int? code, String reason)? onClosed,
+    String version = '0.2.0',
+    String build = 'svg-app',
+  }) => client.connect(
+    username: 'PlayerName',
+    password: 'secret',
+    serverVersion: version,
+    serverBuild: build,
+    onJoinAttempt: onJoinAttempt,
+    onControlPacket: (_) {},
+    onAudioFrame: (_) {},
+    onClosed: onClosed ?? (_, _) {},
+  );
+}
+
+Uint8List _frame(
+  Uint8List payload, {
+  int sequence = 1,
+  int flags = 0,
+  int codec = 1,
+  List<int>? uuid,
+}) {
+  return (BytesBuilder()
+        ..add([0x53, 0x56, 2, flags])
+        ..add(_u32(sequence))
+        ..add(_i16(0))
+        ..add(_u16(32767))
+        ..add(_u16(48000))
+        ..add([1, codec])
+        ..add(_u32(payload.length))
+        ..add(uuid ?? const [])
+        ..add(payload))
+      .toBytes();
 }
 
 class _FakeVoiceWebSocket implements VoiceWebSocket {
@@ -852,10 +743,6 @@ class _FakeVoiceWebSocket implements VoiceWebSocket {
     closeReason = reason;
     await _events.close();
   }
-}
-
-Map<String, Object?> _sentJoin(_FakeVoiceWebSocket socket) {
-  return jsonDecode(socket.sent.first as String) as Map<String, Object?>;
 }
 
 List<int> _u16(int value) {

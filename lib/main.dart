@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show HttpException;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -21,6 +22,7 @@ import 'src/protocol/packets.dart';
 import 'src/protocol/simple_voice_client.dart';
 import 'src/settings/credential_store.dart';
 import 'src/ui/minecraft_widgets.dart';
+import 'src/ui/voice_widgets.dart';
 
 void main() {
   LicenseRegistry.addLicense(() async* {
@@ -42,8 +44,20 @@ const _joinConfirmationTimeoutMessage =
     'confirmation. Please try again.';
 const _micDiagnosticsBatchSize = 25;
 const _silentCodecFrames = 50;
+const _speakerHold = Duration(milliseconds: 600);
+const _maxSpeakersShown = 6;
+const _voiceThreshold = 0.03;
 
 enum _JoinField { server, username, password }
+
+class _Speaker {
+  _Speaker(this.at);
+
+  int at;
+  double level = 0;
+  double? pan;
+  double? gain;
+}
 
 class SimpleVoiceApp extends StatefulWidget {
   const SimpleVoiceApp({
@@ -53,6 +67,7 @@ class SimpleVoiceApp extends StatefulWidget {
     this.notificationBridge,
     this.clientFactory,
     this.internetProbe = internetReachable,
+    this.pageFetcher,
     this.showOpeningSplash = true,
     this.credentialStore,
   });
@@ -62,6 +77,7 @@ class SimpleVoiceApp extends StatefulWidget {
   final CallNotificationBridge? notificationBridge;
   final SimpleVoiceClientFactory? clientFactory;
   final Future<bool> Function() internetProbe;
+  final DiscoveryFetcher? pageFetcher;
   final bool showOpeningSplash;
   final CredentialStore? credentialStore;
 
@@ -129,6 +145,7 @@ class _SimpleVoiceAppState extends State<SimpleVoiceApp> {
           notificationBridge: widget.notificationBridge,
           clientFactory: widget.clientFactory,
           internetProbe: widget.internetProbe,
+          pageFetcher: widget.pageFetcher,
           store: _store,
           language: _language,
           onLanguageChanged: _changeLanguage,
@@ -265,6 +282,7 @@ class _HomeScreen extends StatefulWidget {
     this.notificationBridge,
     this.clientFactory,
     required this.internetProbe,
+    this.pageFetcher,
     required this.store,
     required this.language,
     required this.onLanguageChanged,
@@ -275,6 +293,7 @@ class _HomeScreen extends StatefulWidget {
   final CallNotificationBridge? notificationBridge;
   final SimpleVoiceClientFactory? clientFactory;
   final Future<bool> Function() internetProbe;
+  final DiscoveryFetcher? pageFetcher;
   final CredentialStore store;
   final String? language;
   final ValueChanged<String?> onLanguageChanged;
@@ -297,12 +316,24 @@ class _HomeScreenState extends State<_HomeScreen> {
   bool _encodingMic = false;
   int _pendingAudioFrames = 0;
   Future<void> _audioQueue = Future.value();
-  String _selectedMicFormat = 'pcm16le';
-  AudioCodecSupport _codecSupport = const AudioCodecSupport();
   final _audioClock = Stopwatch()..start();
   Timer? _negotiationTimer;
   Timer? _reconnectTimer;
   Timer? _diagnosticsRefresh;
+  Timer? _waitTimer;
+  Timer? _speakerTimer;
+  bool _waiting = false;
+  int? _waitTotal;
+  int _waitRemaining = 0;
+  String? _joinNotice;
+  Map<String, VoicePlayer> _voicePlayers = {};
+  String? _selfSkin;
+  final Map<String, _Speaker> _speaking = {};
+  final _talkTick = ValueNotifier<int>(0);
+  CurrentGroup? _group;
+  String? _selfUuid;
+  int? _selfAt;
+  double _selfLevel = 0;
   int _reconnectAttempts = 0;
   bool _reconnecting = false;
   bool _fatalSeen = false;
@@ -315,14 +346,10 @@ class _HomeScreenState extends State<_HomeScreen> {
   bool _passwordVisible = false;
   bool _busy = false;
   bool _showMinecraftPortWarning = false;
-  bool _serverFieldError = false;
-  bool _usernameFieldError = false;
-  bool _passwordFieldError = false;
+  final _fieldErrors = <_JoinField>{};
+  final _fieldShakes = {for (final field in _JoinField.values) field: 0};
   int _tab = 0;
   int _minecraftPortWarningShake = 0;
-  int _serverFieldShake = 0;
-  int _usernameFieldShake = 0;
-  int _passwordFieldShake = 0;
   int _micPacketsSentTotal = 0;
   int _micPacketsSinceDiagnosticsUpdate = 0;
   Timer? _joinConfirmationTimer;
@@ -331,7 +358,10 @@ class _HomeScreenState extends State<_HomeScreen> {
   StreamSubscription<Uint8List>? _micSubscription;
   StreamSubscription<CallNotificationAction>? _notificationSubscription;
   late final AudioBridge _audio = widget.audioBridge ?? NativeAudioBridge();
-  late final IncomingAudioHandler _incomingAudio = IncomingAudioHandler(_audio);
+  late final IncomingAudioHandler _incomingAudio = IncomingAudioHandler(
+    _audio,
+    onSpeaker: _updateSpeaker,
+  );
   late final CallNotificationBridge _notification =
       widget.notificationBridge ?? NativeCallNotificationBridge();
   final _serverController = TextEditingController();
@@ -434,7 +464,10 @@ class _HomeScreenState extends State<_HomeScreen> {
     _negotiationTimer?.cancel();
     _reconnectTimer?.cancel();
     _diagnosticsRefresh?.cancel();
+    _waitTimer?.cancel();
+    _speakerTimer?.cancel();
     _pttAvailable.dispose();
+    _talkTick.dispose();
     _joinConfirmationTimer?.cancel();
     _notificationTransientTimer?.cancel();
     _serverController.dispose();
@@ -484,12 +517,13 @@ class _HomeScreenState extends State<_HomeScreen> {
   void _validateFieldOnBlur(_JoinField field) {
     if (_focusNodeFor(field).hasFocus) return;
     if (!_fieldIsEmpty(field)) return;
-    _markRequiredFieldError(field);
+    setState(() => _markRequiredFieldError(field));
   }
 
   void _clearRequiredFieldError(_JoinField field) {
-    if (!_hasRequiredFieldError(field) || _fieldIsEmpty(field)) return;
-    setState(() => _setRequiredFieldError(field, false));
+    if (_joinNotice != null) setState(() => _joinNotice = null);
+    if (!_fieldErrors.contains(field) || _fieldIsEmpty(field)) return;
+    setState(() => _fieldErrors.remove(field));
   }
 
   bool _validateRequiredJoinFields() {
@@ -500,12 +534,7 @@ class _HomeScreenState extends State<_HomeScreen> {
     ];
     if (missing.isEmpty) return true;
 
-    setState(() {
-      for (final field in missing) {
-        _setRequiredFieldError(field, true);
-        _incrementFieldShake(field);
-      }
-    });
+    setState(() => missing.forEach(_markRequiredFieldError));
     _focusNodeFor(missing.first).requestFocus();
     return false;
   }
@@ -526,47 +555,9 @@ class _HomeScreenState extends State<_HomeScreen> {
     };
   }
 
-  bool _hasRequiredFieldError(_JoinField field) {
-    return switch (field) {
-      _JoinField.server => _serverFieldError,
-      _JoinField.username => _usernameFieldError,
-      _JoinField.password => _passwordFieldError,
-    };
-  }
-
-  void _setRequiredFieldError(_JoinField field, bool value) {
-    switch (field) {
-      case _JoinField.server:
-        _serverFieldError = value;
-        break;
-      case _JoinField.username:
-        _usernameFieldError = value;
-        break;
-      case _JoinField.password:
-        _passwordFieldError = value;
-        break;
-    }
-  }
-
   void _markRequiredFieldError(_JoinField field) {
-    setState(() {
-      _setRequiredFieldError(field, true);
-      _incrementFieldShake(field);
-    });
-  }
-
-  void _incrementFieldShake(_JoinField field) {
-    switch (field) {
-      case _JoinField.server:
-        _serverFieldShake++;
-        break;
-      case _JoinField.username:
-        _usernameFieldShake++;
-        break;
-      case _JoinField.password:
-        _passwordFieldShake++;
-        break;
-    }
+    _fieldErrors.add(field);
+    _fieldShakes[field] = _fieldShakes[field]! + 1;
   }
 
   Widget _shakingField({
@@ -637,7 +628,7 @@ class _HomeScreenState extends State<_HomeScreen> {
                       const SizedBox(height: 20),
                       _shakingField(
                         shakeKey: 'serverField',
-                        shake: _serverFieldShake,
+                        shake: _fieldShakes[_JoinField.server]!,
                         child: TextField(
                           style: const TextStyle(color: Colors.white),
                           enabled: !_busy,
@@ -648,7 +639,7 @@ class _HomeScreenState extends State<_HomeScreen> {
                           decoration: InputDecoration(
                             labelText: _l.server,
                             hintText: 'voice.example.com',
-                            errorText: _serverFieldError
+                            errorText: _fieldErrors.contains(_JoinField.server)
                                 ? _l.serverRequired
                                 : null,
                           ),
@@ -674,7 +665,7 @@ class _HomeScreenState extends State<_HomeScreen> {
                       const SizedBox(height: 12),
                       _shakingField(
                         shakeKey: 'usernameField',
-                        shake: _usernameFieldShake,
+                        shake: _fieldShakes[_JoinField.username]!,
                         child: TextField(
                           style: const TextStyle(color: Colors.white),
                           enabled: !_busy,
@@ -685,7 +676,8 @@ class _HomeScreenState extends State<_HomeScreen> {
                               _clearRequiredFieldError(_JoinField.username),
                           decoration: InputDecoration(
                             labelText: _l.username,
-                            errorText: _usernameFieldError
+                            errorText:
+                                _fieldErrors.contains(_JoinField.username)
                                 ? _l.usernameRequired
                                 : null,
                           ),
@@ -694,7 +686,7 @@ class _HomeScreenState extends State<_HomeScreen> {
                       const SizedBox(height: 12),
                       _shakingField(
                         shakeKey: 'passwordField',
-                        shake: _passwordFieldShake,
+                        shake: _fieldShakes[_JoinField.password]!,
                         child: TextField(
                           style: const TextStyle(color: Colors.white),
                           enabled: !_busy,
@@ -705,7 +697,8 @@ class _HomeScreenState extends State<_HomeScreen> {
                               _clearRequiredFieldError(_JoinField.password),
                           decoration: InputDecoration(
                             labelText: _l.password,
-                            errorText: _passwordFieldError
+                            errorText:
+                                _fieldErrors.contains(_JoinField.password)
                                 ? _l.passwordRequired
                                 : null,
                             suffixIcon: IconButton(
@@ -745,12 +738,14 @@ class _HomeScreenState extends State<_HomeScreen> {
                         primary: true,
                         onPressed: _busy ? null : _connect,
                       ),
+                      if (_waiting) _waitLine(),
                       if (_busy &&
                           _diagnostics.state == AppConnectionState.connecting)
                         TextButton(
                           onPressed: _disconnect,
                           child: Text(_l.cancel),
                         ),
+                      if (_joinNotice != null) _joinNoticeView(),
                       const SizedBox(height: 12),
                       Row(
                         children: [
@@ -791,7 +786,13 @@ class _HomeScreenState extends State<_HomeScreen> {
   }
 
   Widget _joinedShell() {
+    final media = MediaQuery.of(context);
+    final inlineDock =
+        media.textScaler.scale(16) >= 24 || media.size.height < 560;
     return Scaffold(
+      bottomNavigationBar: inlineDock || media.viewInsets.bottom > 0
+          ? null
+          : _dockBar(),
       appBar: AppBar(
         title: const Text('Svg-App', style: pixelHeading),
         actions: [
@@ -841,6 +842,8 @@ class _HomeScreenState extends State<_HomeScreen> {
                         const SizedBox(height: 8),
                         Text(_l.transferHint),
                       ],
+                      const SizedBox(height: 12),
+                      _playingOnRow(),
                       const SizedBox(height: 16),
                       Row(
                         children: [
@@ -861,10 +864,12 @@ class _HomeScreenState extends State<_HomeScreen> {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 16),
-                      _callControls(),
                       const Divider(height: 24, color: Color(0xFF898989)),
                       _tab == 0 ? _voiceTab() : _chatTab(),
+                      if (inlineDock) ...[
+                        const Divider(height: 24, color: Color(0xFF898989)),
+                        _dock(),
+                      ],
                     ],
                   ),
                 ),
@@ -876,88 +881,410 @@ class _HomeScreenState extends State<_HomeScreen> {
     );
   }
 
-  Widget _callControls() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Row(
+  Widget _playingOnRow() {
+    final route = _audioRouteText();
+    return Semantics(
+      container: true,
+      excludeSemantics: true,
+      label: '${_l.playingOn} $route',
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        runSpacing: 6,
         children: [
-          Expanded(
-            child: SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text(_l.microphone),
-              subtitle: Text(_muted ? _l.muted : _l.unmuted),
-              value: !_muted,
-              onChanged: _setMicEnabled,
+          Text(_l.playingOn),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: const BoxDecoration(
+              color: Color(0xFF666666),
+              border: Border(
+                top: BorderSide(color: Color(0xFFAAAAAA), width: 2),
+                left: BorderSide(color: Color(0xFFAAAAAA), width: 2),
+                right: BorderSide(color: Color(0xFF333333), width: 2),
+                bottom: BorderSide(color: Color(0xFF333333), width: 2),
+              ),
             ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            width: 80,
-            child: _speakerToggleButton(
-              key: const Key('voiceSpeakerToggleButton'),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _diagnostics.audioRoute == 'speaker'
+                      ? Icons.volume_up
+                      : Icons.phone_in_talk,
+                  size: 18,
+                  color: Colors.white,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    route,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
       ),
-      SwitchListTile(
-        key: const Key('openMicSwitch'),
-        contentPadding: EdgeInsets.zero,
-        title: Text(_l.openMic),
-        subtitle: Text(_l.pttOnly),
-        value: _openMic,
-        onChanged: (value) {
-          ++_micGeneration;
-          setState(() {
-            _openMic = value;
-            _pttActive = false;
-            _notificationOpenMicOverride = false;
-          });
-          unawaited(_updateCallNotification());
-        },
+    );
+  }
+
+  Widget _dockBar() => Material(
+    color: const Color(0xFFC6C6C6),
+    child: DecoratedBox(
+      decoration: const BoxDecoration(
+        border: Border(top: BorderSide(color: Color(0xFFF4F4F4), width: 4)),
       ),
-      if (!_effectiveOpenMic) ...[
-        const SizedBox(height: 8),
-        HoldToTalk(
-          key: const Key('inlinePtt'),
-          available: _pttAvailable,
-          enabled: !_muted && _diagnostics.micRunning,
-          label: _l.holdToTalk,
-          talkingLabel: _l.talking,
-          hint: _l.pttAccessibleHint,
-          onTalkingChanged: _setPttActive,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+          child: Center(
+            heightFactor: 1,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 760),
+              child: _dock(),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _dock() {
+    final Widget main;
+    if (_effectiveOpenMic && !_muted) {
+      main = Semantics(
+        container: true,
+        excludeSemantics: true,
+        label: _l.openMicOn,
+        child: Container(
+          width: double.infinity,
+          constraints: const BoxConstraints(minHeight: 64),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: const Color(0xFF4C4879),
+            border: Border.all(color: const Color(0xFF232323), width: 3),
+          ),
+          child: Text(
+            _l.openMicOn,
+            textAlign: TextAlign.center,
+            style: pixelHeading.copyWith(color: Colors.white),
+          ),
+        ),
+      );
+    } else {
+      main = HoldToTalk(
+        key: const Key('inlinePtt'),
+        available: _pttAvailable,
+        enabled: !_muted && _diagnostics.micRunning,
+        label: _muted ? _l.micMuted : _l.holdToTalk,
+        talkingLabel: _l.talking,
+        hint: _l.pttAccessibleHint,
+        onTalkingChanged: _setPttActive,
+      );
+    }
+    final mic = SizedBox(width: 80, child: _micToggleButton());
+    final speaker = SizedBox(
+      width: 80,
+      child: _speakerToggleButton(key: const Key('voiceSpeakerToggleButton')),
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) => constraints.maxWidth < 330
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    main,
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [mic, speaker],
+                    ),
+                  ],
+                )
+              : Row(
+                  children: [
+                    mic,
+                    const SizedBox(width: 8),
+                    Expanded(child: main),
+                    const SizedBox(width: 8),
+                    speaker,
+                  ],
+                ),
         ),
         const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: MicModeSwitch(
+                key: const Key('openMicSwitch'),
+                openMic: _openMic,
+                onChanged: (value) {
+                  if (value == _openMic) return;
+                  ++_micGeneration;
+                  setState(() {
+                    _openMic = value;
+                    _pttActive = false;
+                    _notificationOpenMicOverride = false;
+                  });
+                  unawaited(_updateCallNotification());
+                },
+              ),
+            ),
+            IconButton(
+              key: const Key('openPttButton'),
+              tooltip: _l.fullscreenPtt,
+              icon: const Icon(Icons.fullscreen),
+              onPressed: _transferring ? null : _showPtt,
+            ),
+          ],
+        ),
       ],
-      StoneButton(
-        key: const Key('openPttButton'),
-        label: _l.fullscreenPtt,
-        icon: Icons.fullscreen,
-        onPressed: _transferring ? null : _showPtt,
+    );
+  }
+
+  Widget _micToggleButton() => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      IconButton.filledTonal(
+        key: const Key('micToggleButton'),
+        tooltip: _muted ? _l.unmute : _l.mute,
+        icon: Icon(_muted ? Icons.mic_off : Icons.mic),
+        style: IconButton.styleFrom(
+          backgroundColor: _muted
+              ? const Color(0xFF666666)
+              : const Color(0xFF326F20),
+          foregroundColor: Colors.white,
+          shape: const RoundedRectangleBorder(),
+        ),
+        onPressed: () => _setMicEnabled(_muted),
+      ),
+      const SizedBox(height: 4),
+      Text(_l.microphone, textAlign: TextAlign.center),
+    ],
+  );
+
+  Widget _voiceTab() => ValueListenableBuilder<int>(
+    valueListenable: _talkTick,
+    builder: (context, _, _) => _voiceBody(),
+  );
+
+  Widget _voiceBody() {
+    final group = _group;
+    final selfTalking = _selfAt != null;
+    final selfId = _selfUuid ?? _displayUsername();
+    final talking = _speaking.entries.toList();
+    final players = group == null
+        ? [
+            for (final player in _voicePlayers.entries)
+              if (!_speaking.containsKey(player.key))
+                (player.key, player.value.name, player.value.skin),
+          ]
+        : [
+            for (final member in group.members)
+              if (!_speaking.containsKey(member.uuid) &&
+                  !(member.self && selfTalking))
+                (
+                  member.uuid,
+                  member.self ? _l.youLabel : member.name,
+                  member.skin ?? _voicePlayers[member.uuid]?.skin,
+                ),
+          ];
+    final total = group?.members.length ?? _voicePlayers.length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _channelHeader(group),
+        const SizedBox(height: 16),
+        Text(
+          _l.speakingNow,
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 8),
+        if (!selfTalking && talking.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              border: Border.all(color: const Color(0xFF898989), width: 2),
+            ),
+            child: Row(
+              children: [
+                const ExcludeSemantics(child: Icon(Icons.headphones)),
+                const SizedBox(width: 12),
+                Expanded(child: Text(_l.nobodyTalking)),
+              ],
+            ),
+          ),
+        if (selfTalking)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: SpeakerCard(
+              uuid: selfId,
+              name: _displayUsername(),
+              level: _selfLevel,
+              self: true,
+              skin:
+                  _selfSkin ??
+                  group?.members
+                      .where((member) => member.self)
+                      .firstOrNull
+                      ?.skin,
+            ),
+          ),
+        for (final entry in talking.take(_maxSpeakersShown))
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: SpeakerCard(
+              uuid: entry.key,
+              name:
+                  _voicePlayers[entry.key]?.name ??
+                  group?.members
+                      .where((member) => member.uuid == entry.key)
+                      .firstOrNull
+                      ?.name ??
+                  _l.unknownPlayer,
+              skin:
+                  group?.members
+                      .where((member) => member.uuid == entry.key)
+                      .firstOrNull
+                      ?.skin ??
+                  _voicePlayers[entry.key]?.skin,
+              level: entry.value.level,
+              pan: entry.value.pan,
+              gain: entry.value.gain,
+              group:
+                  group != null &&
+                  entry.value.pan == null &&
+                  entry.value.gain == null,
+            ),
+          ),
+        if (talking.length > _maxSpeakersShown)
+          Text(_l.andMore(talking.length - _maxSpeakersShown)),
+        if (group != null) ...[
+          const SizedBox(height: 4),
+          Text(_l.groupPrivateHint),
+        ],
+        const SizedBox(height: 16),
+        Text(
+          group == null ? _l.playersInVoice(total) : _l.membersInGroup(total),
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final (uuid, name, skin) in players)
+              RosterChip(uuid: uuid, name: name, skin: skin),
+          ],
+        ),
+        if (_diagnostics.audioError.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(
+            _humanReadableAudioError(_diagnostics.audioError),
+            style: const TextStyle(color: Color(0xFF9B211C)),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _channelHeader(CurrentGroup? group) => Row(
+    children: [
+      ExcludeSemantics(
+        child: Icon(
+          group == null
+              ? Icons.public
+              : group.hasPassword
+              ? Icons.lock
+              : Icons.groups,
+          size: 28,
+        ),
+      ),
+      const SizedBox(width: 12),
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              group?.name ?? _l.openChannel,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+            ),
+            Text(
+              group == null
+                  ? _l.openChannelHint
+                  : group.hasPassword
+                  ? _l.closedGroup
+                  : _l.groupLabel,
+            ),
+          ],
+        ),
       ),
     ],
   );
 
-  Widget _voiceTab() => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(
-        _l.inVoiceChat,
-        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
-      ),
-      const SizedBox(height: 8),
-      Text(_l.usernameValue(_displayUsername())),
-      const SizedBox(height: 8),
-      Text(_l.microphoneValue(_micStatusText())),
-      Text(_l.playbackValue(_playbackStatusText(), _audioRouteText())),
-      if (_diagnostics.audioError.isNotEmpty) ...[
-        const SizedBox(height: 8),
-        Text(
-          _humanReadableAudioError(_diagnostics.audioError),
-          style: const TextStyle(color: Color(0xFF9B211C)),
+  Widget _waitLine() => Padding(
+    padding: const EdgeInsets.only(top: 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                container: true,
+                child: Text(_l.waitingForGame),
+              ),
+            ),
+            if (_waitTotal != null)
+              ExcludeSemantics(
+                child: Text(
+                  '$_waitRemaining s',
+                  style: const TextStyle(
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ExcludeSemantics(
+          child: LinearProgressIndicator(
+            minHeight: 8,
+            value: _waitTotal == null ? null : _waitRemaining / _waitTotal!,
+          ),
         ),
       ],
-    ],
+    ),
   );
+
+  Widget _joinNoticeView() {
+    final color = Theme.of(context).colorScheme.error;
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Semantics(
+        liveRegion: true,
+        container: true,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ExcludeSemantics(child: Icon(Icons.error_outline, color: color)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(_joinNotice!, style: TextStyle(color: color)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _chatTab() => Column(
     children: [
@@ -1062,6 +1389,7 @@ class _HomeScreenState extends State<_HomeScreen> {
     _diagnosticsRefresh?.cancel();
     _diagnosticsRefresh = Timer.periodic(const Duration(seconds: 1), (_) {
       _flushMicPacketDiagnostics();
+      unawaited(_audio.refreshAudioDebugInfo());
       tick.value++;
     });
     showModalBottomSheet<void>(
@@ -1120,7 +1448,9 @@ class _HomeScreenState extends State<_HomeScreen> {
       return;
     }
 
+    _clearWait();
     setState(() {
+      _joinNotice = null;
       _busy = true;
       _diagnostics = DiagnosticsSnapshot(
         serverUrl: server,
@@ -1140,19 +1470,48 @@ class _HomeScreenState extends State<_HomeScreen> {
         ),
       );
 
-      final discoveredVersion = await discoverServerVersion(websocketUri);
-      if (!mounted || generation != _connectionGeneration) return;
       final codecSupport = await _audio.prepareCodecs();
       if (!mounted || generation != _connectionGeneration) return;
-      _codecSupport = codecSupport;
+      if (!codecSupport.encoder || !codecSupport.decoder) {
+        _blockJoin(_l.opusMicUnavailable, server, websocketText);
+        return;
+      }
+      final authType = await fetchAuthType(
+        websocketUri,
+        fetchConfig: widget.pageFetcher,
+      );
+      if (!mounted || generation != _connectionGeneration) return;
+      if (authType == 'token') {
+        _blockJoin(_l.tokenOnlyServer, server, websocketText);
+        return;
+      }
+      final info = await discoverServerInfo(
+        websocketUri,
+        fetchPage: widget.pageFetcher,
+      );
+      if (!mounted || generation != _connectionGeneration) return;
+      switch (versionGate(info.version)) {
+        case VersionGate.older:
+          _blockJoin(_l.olderServer, server, websocketText);
+          return;
+        case VersionGate.newer:
+          _blockJoin(_l.newerServer, server, websocketText);
+          return;
+        case VersionGate.connect:
+          break;
+      }
       _incomingAudio.emptyOpusDecodes = 0;
       _emptyEncodes = 0;
       _micReady = false;
+      _clearSpeakers();
+      _voicePlayers = {};
+      _selfSkin = null;
+      _group = null;
       ++_micGeneration;
       ++_audioGeneration;
-      final client = widget.clientFactory == null
-          ? SimpleVoiceClient(websocketUri)
-          : widget.clientFactory!(websocketUri);
+      final client = (widget.clientFactory ?? SimpleVoiceClient.new)(
+        websocketUri,
+      );
       _client = client;
       setState(() {
         _micPacketsSentTotal = 0;
@@ -1161,16 +1520,14 @@ class _HomeScreenState extends State<_HomeScreen> {
           serverUrl: server,
           websocketUrl: websocketText,
           state: AppConnectionState.connecting,
-          selectedAudioMode: 'legacy',
-          decoderStatus: _codecSupport.decoder
-              ? 'Native Opus ready'
-              : 'Native Opus unavailable',
+          decoderStatus: 'Native Opus ready',
         );
       });
       await client.connect(
         username: username,
         password: password,
-        discoveredVersion: discoveredVersion,
+        serverVersion: info.version ?? targetServerVersion,
+        serverBuild: info.build ?? defaultServerBuild,
         onJoinAttempt: () {
           if (mounted && generation == _connectionGeneration) {
             _startJoinConfirmationTimer();
@@ -1191,11 +1548,16 @@ class _HomeScreenState extends State<_HomeScreen> {
     } catch (error) {
       if (!mounted || generation != _connectionGeneration) return;
       _joinConfirmationTimer?.cancel();
-      final message = isNetworkDownError(error) && !await widget.internetProbe()
+      _clearWait();
+      final rejected = error is AuthRejected;
+      final message = rejected
+          ? _humanReadableAuthError(error)
+          : isNetworkDownError(error) && !await widget.internetProbe()
           ? _l.noInternet
           : _humanReadableConnectionError(error);
       if (!mounted || generation != _connectionGeneration) return;
       final retry =
+          !rejected &&
           _reconnecting &&
           shouldReconnect(closeCode: null, attempts: _reconnectAttempts);
       setState(() {
@@ -1219,13 +1581,106 @@ class _HomeScreenState extends State<_HomeScreen> {
     }
   }
 
+  void _blockJoin(String message, String server, String websocketUrl) {
+    _reconnecting = false;
+    setState(() {
+      _busy = false;
+      _diagnostics = DiagnosticsSnapshot(
+        serverUrl: server,
+        websocketUrl: websocketUrl,
+        state: AppConnectionState.fatalError,
+        lastCloseReason: message,
+      );
+    });
+    _announceBlock(message);
+  }
+
+  void _announceBlock(String message) {
+    if (!mounted) return;
+    setState(() => _joinNotice = message);
+    _showToast(message);
+  }
+
+  void _startWait(int? seconds) {
+    if (_waiting) return;
+    _waiting = true;
+    _waitTotal = seconds;
+    _waitRemaining = seconds ?? 0;
+    _startJoinConfirmationTimer(Duration(seconds: (seconds ?? 60) + 10));
+    if (seconds == null) return;
+    _waitTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || !_waiting) return;
+      setState(() => _waitRemaining = math.max(0, _waitRemaining - 1));
+    });
+  }
+
+  void _clearWait() {
+    _waitTimer?.cancel();
+    _waiting = false;
+  }
+
+  void _updateSpeaker(String uuid, SpeakerActivity? activity) {
+    if (!mounted) return;
+    if (activity == null) {
+      _speaking.remove(uuid);
+    } else {
+      final speaker = _speaking[uuid] ??= _Speaker(0);
+      speaker.at = _audioClock.elapsedMicroseconds;
+      speaker.level = math.max(activity.level, speaker.level * 0.85);
+      speaker.pan = activity.pan;
+      speaker.gain = activity.gain;
+      _startTalkTimer();
+    }
+    _talkTick.value++;
+  }
+
+  void _noteOwnVoice(Uint8List pcm) {
+    final level = pcmLevel(pcm);
+    _selfLevel = math.max(level, _selfLevel * 0.85);
+    if (level < _voiceThreshold) return;
+    final started = _selfAt == null;
+    _selfAt = _audioClock.elapsedMicroseconds;
+    _startTalkTimer();
+    if (started && mounted) _talkTick.value++;
+  }
+
+  void _clearSpeakers() {
+    _speaking.clear();
+    _selfAt = null;
+    _selfLevel = 0;
+    if (mounted) _talkTick.value++;
+  }
+
+  void _startTalkTimer() {
+    final slow = WidgetsBinding
+        .instance
+        .platformDispatcher
+        .accessibilityFeatures
+        .disableAnimations;
+    _speakerTimer ??= Timer.periodic(Duration(milliseconds: slow ? 250 : 100), (
+      _,
+    ) {
+      final now = _audioClock.elapsedMicroseconds;
+      final hold = _speakerHold.inMicroseconds;
+      _speaking.removeWhere((_, speaker) => now - speaker.at > hold);
+      if (_selfAt != null && now - _selfAt! > hold) _selfAt = null;
+      if (_speaking.isEmpty && _selfAt == null) {
+        _speakerTimer?.cancel();
+        _speakerTimer = null;
+        _selfLevel = 0;
+      }
+      if (mounted) _talkTick.value++;
+    });
+  }
+
   void _handleControlPacket(Map<String, Object?> packet) {
     if (!mounted) return;
     final type = controlPacketType(packet);
     final message = controlPacketMessage(packet);
     var becameConnected = false;
     var resumedTransfer = false;
-    if (isFatalServerError(packet)) _fatalSeen = true;
+    final fatal = isFatalServerError(packet);
+    if (fatal) _fatalSeen = true;
     setState(() {
       if (type == 'chat' ||
           type == 'info' ||
@@ -1234,8 +1689,11 @@ class _HomeScreenState extends State<_HomeScreen> {
               !isTransferStatusPacket(packet))) {
         _timeline.add(message);
       }
-      if (isConnectedStatusPacket(packet)) {
+      if (isWaitingStatusPacket(packet) && !_connected) {
+        _startWait(waitSeconds(packet));
+      } else if (isConnectedStatusPacket(packet)) {
         _joinConfirmationTimer?.cancel();
+        _clearWait();
         _busy = false;
         becameConnected = !_connected;
         if (becameConnected) {
@@ -1244,6 +1702,8 @@ class _HomeScreenState extends State<_HomeScreen> {
           _localAudioTest = false;
           _localAudioActive = false;
         }
+        final uuid = packet['uuid'];
+        if (uuid is String) _selfUuid = uuid.toLowerCase();
         final wasTransferring = _transferring;
         resumedTransfer = wasTransferring;
         _connected = true;
@@ -1266,14 +1726,19 @@ class _HomeScreenState extends State<_HomeScreen> {
         _micReady = false;
         _negotiationTimer?.cancel();
         unawaited(_audio.resetCodecs());
+        _clearSpeakers();
+        _voicePlayers = {};
+        _selfSkin = null;
+        _group = null;
         _transferring = true;
         _pttActive = false;
         _pttAvailable.value = false;
         _diagnostics = _diagnostics.copyWith(
           state: AppConnectionState.transferring,
         );
-      } else if (type == 'error') {
+      } else if (type == 'error' && fatal) {
         _joinConfirmationTimer?.cancel();
+        _clearWait();
         _busy = false;
         _diagnostics = _diagnostics.copyWith(
           state: AppConnectionState.fatalError,
@@ -1281,17 +1746,13 @@ class _HomeScreenState extends State<_HomeScreen> {
         );
       } else if (type == 'capabilities_ack') {
         _negotiationTimer?.cancel();
-        final format = packet['selectedMicFormat'];
-        _selectedMicFormat = format == 'opus' ? 'opus' : 'pcm16le';
-        _micReady =
-            (format == null ||
-            format == 'pcm16le' ||
-            (format == 'opus' && _codecSupport.encoder));
+        _micReady = true;
         ++_micGeneration;
-        _diagnostics = _diagnostics.copyWith(
-          selectedMicFormat: _selectedMicFormat,
-          selectedAudioMode: selectedAudioModeFromCapabilitiesAck(packet),
-        );
+      } else if (type == 'voice_players') {
+        _voicePlayers = voicePlayersFromPacket(packet);
+        _selfSkin = skinId(packet['selfSkin']);
+      } else if (type == 'groups') {
+        _group = currentGroupFromPacket(packet);
       } else if (type == 'chat') {
         _diagnostics = _diagnostics.copyWith(
           chatReceived: _diagnostics.chatReceived + 1,
@@ -1299,16 +1760,8 @@ class _HomeScreenState extends State<_HomeScreen> {
       }
     });
     if (type == 'error') _showToast(_humanReadableServerError(message));
-    if (type == 'capabilities_ack' && !_micReady) {
-      _showToast(_l.opusMicUnavailable);
-    }
-    if (type == 'capabilities_ack' &&
-        packet['selectedMode'] == 'svg-v2' &&
-        !_codecSupport.decoder) {
-      _showToast(_l.unsupportedAudio);
-    }
     if (becameConnected) {
-      _advertiseCodecs();
+      _sendCapabilities();
       unawaited(_startConnectedAudio());
     } else if (_connected) {
       if (resumedTransfer && !_micReady) _startAudioNegotiationTimer();
@@ -1316,33 +1769,17 @@ class _HomeScreenState extends State<_HomeScreen> {
     }
   }
 
-  void _advertiseCodecs({bool renegotiate = false}) {
+  void _sendCapabilities() {
     _emptyEncodes = 0;
     _micReady = false;
     ++_micGeneration;
     _startAudioNegotiationTimer();
-    _client?.sendCapabilities(
-      opusEncoder: _codecSupport.encoder,
-      opusDecoder: _codecSupport.decoder,
-      renegotiate: renegotiate,
-    );
+    _client?.sendCapabilities();
   }
 
-  void _withdrawDecoder() {
-    _codecSupport = AudioCodecSupport(encoder: _codecSupport.encoder);
-    setState(
-      () => _diagnostics = _diagnostics.copyWith(
-        decoderStatus: 'Native Opus failed; legacy requested',
-      ),
-    );
-    _advertiseCodecs(renegotiate: true);
-    _showToast(_l.unsupportedAudio);
-  }
-
-  void _withdrawEncoder() {
-    _codecSupport = AudioCodecSupport(decoder: _codecSupport.decoder);
-    _advertiseCodecs(renegotiate: true);
-    _showToast(_l.opusMicFailed);
+  Future<void> _failCodec() async {
+    await _disconnect();
+    _announceBlock(_l.audioCodecFailed);
   }
 
   void _scheduleReconnect() {
@@ -1385,25 +1822,20 @@ class _HomeScreenState extends State<_HomeScreen> {
       if (!current() || _audioClock.elapsedMicroseconds - received > 150000) {
         return;
       }
-      final unsupportedOpusBefore = _diagnostics.unsupportedOpusFrames;
       final next = await _incomingAudio.handle(
         Uint8List.fromList(bytes),
         _diagnostics,
-        opusDecoder: _codecSupport.decoder,
         isCurrent: current,
       );
       if (!current()) return;
       setState(() => _diagnostics = _withAudioState(next));
-      if (next.unsupportedOpusFrames > unsupportedOpusBefore) {
-        _showToast(_l.unsupportedAudio);
-      }
       if (_incomingAudio.emptyOpusDecodes >= _silentCodecFrames) {
         _incomingAudio.emptyOpusDecodes = 0;
-        _withdrawDecoder();
+        unawaited(_failCodec());
       }
     } on PlatformException {
       if (!current()) return;
-      _withdrawDecoder();
+      unawaited(_failCodec());
     } finally {
       _pendingAudioFrames--;
       completed.complete();
@@ -1416,16 +1848,7 @@ class _HomeScreenState extends State<_HomeScreen> {
         (_connected || _reconnecting) &&
         !_fatalSeen &&
         shouldReconnect(closeCode: code, attempts: _reconnectAttempts);
-    ++_audioGeneration;
-    ++_micGeneration;
-    _micReady = false;
-    _negotiationTimer?.cancel();
-    ++_connectionGeneration;
-    if (_pttOverlayOpen) Navigator.of(context).pop();
-    _transferring = false;
-    _pttAvailable.value = false;
-    _joinConfirmationTimer?.cancel();
-    _notificationTransientTimer?.cancel();
+    _resetCallState();
     unawaited(_notification.stop());
     unawaited(_stopRuntimeAudio());
     setState(() {
@@ -1445,19 +1868,20 @@ class _HomeScreenState extends State<_HomeScreen> {
     final exhausted =
         _reconnecting && _reconnectAttempts >= maxReconnectAttempts;
     _reconnecting = false;
-    final message =
-        code == outdatedClientCloseCode &&
-            reason.trim() == appProtocolUnsupportedReason
+    final trimmed = reason.trim();
+    if (code == joinWaitExpiredCloseCode) {
+      _announceBlock(_l.joinWaitExpired);
+      return;
+    }
+    final message = updateRequiredCloseReasons.contains(trimmed)
         ? _l.updateRequired
-        : reason.trim() == unsupportedClientTypeReason
+        : trimmed == unsupportedClientTypeReason
         ? _l.clientTypeBlocked
-        : isOpusMicrophoneRequired(reason)
-        ? _l.opusMicUnavailable
         : exhausted
         ? _l.connectionLost
-        : reason.trim().isEmpty
+        : trimmed.isEmpty
         ? ''
-        : _l.serverDisconnected(reason.trim());
+        : _l.serverDisconnected(trimmed);
     if (message.isNotEmpty) _showToast(message);
   }
 
@@ -1498,11 +1922,14 @@ class _HomeScreenState extends State<_HomeScreen> {
     }
   }
 
-  void _startJoinConfirmationTimer() {
+  void _startJoinConfirmationTimer([
+    Duration timeout = _joinConfirmationTimeout,
+  ]) {
     _joinConfirmationTimer?.cancel();
-    _joinConfirmationTimer = Timer(_joinConfirmationTimeout, () {
+    _joinConfirmationTimer = Timer(timeout, () {
       if (!mounted || !_busy || _connected) return;
       ++_connectionGeneration;
+      _clearWait();
       unawaited(_client?.disconnect());
       setState(() {
         _busy = false;
@@ -1547,6 +1974,7 @@ class _HomeScreenState extends State<_HomeScreen> {
       }
       return error.message.isEmpty ? _l.invalidAddress : error.message;
     }
+    if (error is HttpException) return _l.connectionError;
     final text = error.toString();
     final lower = text.toLowerCase();
     if (lower.contains('connection closed before full header')) {
@@ -1567,11 +1995,18 @@ class _HomeScreenState extends State<_HomeScreen> {
     return text;
   }
 
-  String _humanReadableServerError(String message) {
-    if (isOpusMicrophoneRequired(message)) {
-      return _l.opusMicUnavailable;
+  String _humanReadableAuthError(AuthRejected error) {
+    final lower = error.message.toLowerCase();
+    if (lower.contains('invalid username or password') ||
+        lower.contains('username required')) {
+      return _l.loginRejected;
     }
-    if (message == appProtocolUnsupportedMessage) return _l.updateRequired;
+    if (error.status == 400) return _l.updateRequired;
+    return error.message.isEmpty ? _l.connectionError : error.message;
+  }
+
+  String _humanReadableServerError(String message) {
+    if (updateRequiredMessages.contains(message)) return _l.updateRequired;
     if (message == unsupportedClientTypeMessage) return _l.clientTypeBlocked;
     final lower = message.toLowerCase();
     if (const {
@@ -1602,22 +2037,32 @@ class _HomeScreenState extends State<_HomeScreen> {
     return true;
   }
 
-  Future<void> _disconnect() async {
+  void _resetCallState() {
     ++_audioGeneration;
     ++_micGeneration;
     _micReady = false;
     _negotiationTimer?.cancel();
-    _reconnectTimer?.cancel();
-    _reconnecting = false;
-    if (_pttOverlayOpen) Navigator.of(context).pop();
     ++_connectionGeneration;
-    _connected = false;
-    _busy = false;
+    if (_pttOverlayOpen) Navigator.of(context).pop();
     _transferring = false;
     _pttAvailable.value = false;
     _joinConfirmationTimer?.cancel();
-    _flushMicPacketDiagnostics();
+    _clearWait();
+    _clearSpeakers();
+    _voicePlayers = {};
+    _selfSkin = null;
+    _group = null;
+    _selfUuid = null;
     _notificationTransientTimer?.cancel();
+  }
+
+  Future<void> _disconnect() async {
+    _reconnectTimer?.cancel();
+    _reconnecting = false;
+    _resetCallState();
+    _connected = false;
+    _busy = false;
+    _flushMicPacketDiagnostics();
     await _client?.disconnect();
     unawaited(_notification.stop());
     await _stopRuntimeAudio();
@@ -1663,14 +2108,21 @@ class _HomeScreenState extends State<_HomeScreen> {
         audioError: _audio.state.lastError,
       );
     });
+    _showAudioStartError(micAllowed, micStarted, playbackStarted);
+    await _startCallNotification();
+  }
+
+  void _showAudioStartError(
+    bool micAllowed,
+    bool micStarted,
+    bool playbackStarted,
+  ) {
     if (!micAllowed) {
       _showToast(_l.micDenied);
-    } else if (!micStarted && _audio.state.lastError.isNotEmpty) {
-      _showToast(_humanReadableAudioError(_audio.state.lastError));
-    } else if (!playbackStarted && _audio.state.lastError.isNotEmpty) {
+    } else if ((!micStarted || !playbackStarted) &&
+        _audio.state.lastError.isNotEmpty) {
       _showToast(_humanReadableAudioError(_audio.state.lastError));
     }
-    await _startCallNotification();
   }
 
   Future<void> _subscribeMicPackets() async {
@@ -1706,12 +2158,8 @@ class _HomeScreenState extends State<_HomeScreen> {
       pttActive: _pttActive,
     );
     if (!gate.shouldSend(packet) || !_micReady) return;
-    if (_selectedMicFormat == 'opus') {
-      unawaited(_sendOpusMic(packet));
-    } else {
-      _client?.sendMicPacket(packet);
-      _recordMicPacketSent();
-    }
+    _noteOwnVoice(packet);
+    unawaited(_sendOpusMic(packet));
   }
 
   Future<void> _sendOpusMic(Uint8List pcm) async {
@@ -1736,7 +2184,7 @@ class _HomeScreenState extends State<_HomeScreen> {
         return;
       }
       if (packet == null || packet.isEmpty || packet.lengthInBytes > 1275) {
-        if (++_emptyEncodes >= _silentCodecFrames) _withdrawEncoder();
+        if (++_emptyEncodes >= _silentCodecFrames) unawaited(_failCodec());
         return;
       }
       _emptyEncodes = 0;
@@ -1749,7 +2197,7 @@ class _HomeScreenState extends State<_HomeScreen> {
           _transferring) {
         return;
       }
-      _withdrawEncoder();
+      unawaited(_failCodec());
     } finally {
       _encodingMic = false;
     }
@@ -1860,13 +2308,7 @@ class _HomeScreenState extends State<_HomeScreen> {
         audioError: _audio.state.lastError,
       );
     });
-    if (!micAllowed) {
-      _showToast(_l.micDenied);
-    } else if (!micStarted && _audio.state.lastError.isNotEmpty) {
-      _showToast(_humanReadableAudioError(_audio.state.lastError));
-    } else if (!playbackStarted && _audio.state.lastError.isNotEmpty) {
-      _showToast(_humanReadableAudioError(_audio.state.lastError));
-    }
+    _showAudioStartError(micAllowed, micStarted, playbackStarted);
   }
 
   Future<void> _stopLocalAudioTest() async {
@@ -2005,10 +2447,6 @@ class _HomeScreenState extends State<_HomeScreen> {
       case AppConnectionState.disconnected:
         return _l.disconnected;
     }
-  }
-
-  String _playbackStatusText() {
-    return _diagnostics.playbackRunning ? _l.playbackOn : _l.playbackOff;
   }
 
   String _audioRouteText() {

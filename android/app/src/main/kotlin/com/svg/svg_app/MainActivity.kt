@@ -12,6 +12,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -20,6 +21,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.RejectedExecutionException
+import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
     private val audioChannelName = "simple_voice_app/audio"
@@ -41,6 +43,7 @@ class MainActivity : FlutterActivity() {
     private var speakerphoneRequested = false
     private var lastAudioRouteError = ""
     @Volatile private var micActive = false
+    private var proximityLock: PowerManager.WakeLock? = null
     private val opus = OpusAudio()
     private val codecWorker = object : ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(8)) {
         override fun terminated() { opus.close() }
@@ -112,12 +115,8 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "requestPermission" -> requestNotificationPermission(result)
-                "start" -> {
+                "start", "update" -> {
                     CallNotificationService.start(this, notificationArgs(call.arguments))
-                    result.success(null)
-                }
-                "update" -> {
-                    CallNotificationService.update(this, notificationArgs(call.arguments))
                     result.success(null)
                 }
                 "stop" -> {
@@ -236,7 +235,7 @@ class MainActivity : FlutterActivity() {
     private fun startMic(): Boolean {
         if (!hasMicPermission()) return false
         if (micActive) return true
-        enterCommunicationMode()
+        applyAudioRoute(speakerphoneRequested)
 
         val minBuffer = AudioRecord.getMinBufferSize(
             sampleRate,
@@ -259,6 +258,7 @@ class MainActivity : FlutterActivity() {
             }
             audioRecord = record
             micActive = true
+            updateProximityLock()
             record.startRecording()
             micThread = Thread({ readMicLoop(record) }, "simple-voice-mic")
             micThread?.start()
@@ -313,6 +313,7 @@ class MainActivity : FlutterActivity() {
         }
         audioRecord?.release()
         audioRecord = null
+        updateProximityLock()
     }
 
     private fun startPlayback(): Boolean {
@@ -332,7 +333,7 @@ class MainActivity : FlutterActivity() {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                 .build()
             val attributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             val track = AudioTrack.Builder()
@@ -348,6 +349,7 @@ class MainActivity : FlutterActivity() {
             audioTrack = track
             track.setVolume(AudioTrack.getMaxVolume())
             applyPlaybackRoute()
+            updateProximityLock()
             track.play()
             true
         } catch (error: Throwable) {
@@ -395,7 +397,8 @@ class MainActivity : FlutterActivity() {
         while (offset + 3 < bytes.size) {
             val left = readPcm16Le(bytes, offset)
             val right = readPcm16Le(bytes, offset + 2)
-            val mono = ((left + right) / 2).toShort()
+            // In call mode the built-in speaker plays only the left channel, so keep both pans audible.
+            val mono = ((left + right) * 0.7071).roundToInt().coerceIn(-32768, 32767).toShort()
             writePcm16Le(output, offset, mono)
             writePcm16Le(output, offset + 2, mono)
             offset += 4
@@ -415,18 +418,18 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun shouldDownmixPlaybackToMono(): Boolean {
-        if (speakerphoneRequested) return false
+        if (speakerphoneRequested) return true
         val audioManager = audioManager()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             when (audioManager.communicationDevice?.type) {
                 AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> return true
-                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> return false
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> return true
                 null -> {}
                 else -> return false
             }
         } else {
             @Suppress("DEPRECATION")
-            if (audioManager.isSpeakerphoneOn) return false
+            if (audioManager.isSpeakerphoneOn) return true
         }
         return !hasExternalStereoOutput(audioManager)
     }
@@ -446,6 +449,7 @@ class MainActivity : FlutterActivity() {
         }
         audioTrack?.release()
         audioTrack = null
+        updateProximityLock()
     }
 
     private fun resetAudio() {
@@ -467,27 +471,14 @@ class MainActivity : FlutterActivity() {
 
     private fun setSpeakerphone(enabled: Boolean): Boolean {
         speakerphoneRequested = enabled
-        enterCommunicationMode()
         return applyAudioRoute(enabled)
-    }
-
-    private fun enterCommunicationMode() {
-        val audioManager = audioManager()
-        audioManager.mode = if (speakerphoneRequested) {
-            AudioManager.MODE_NORMAL
-        } else {
-            AudioManager.MODE_IN_COMMUNICATION
-        }
-        applyAudioRoute(speakerphoneRequested)
     }
 
     private fun applyAudioRoute(speaker: Boolean): Boolean {
         val audioManager = audioManager()
-        audioManager.mode = if (speaker) {
-            AudioManager.MODE_NORMAL
-        } else {
-            AudioManager.MODE_IN_COMMUNICATION
-        }
+        // Call mode for both routes, so the volume keys follow call volume.
+        // A speaker communication device in MODE_NORMAL while capturing leaves the track on the earpiece.
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         val communicationApplied = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val type = if (speaker) {
                 AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
@@ -510,6 +501,7 @@ class MainActivity : FlutterActivity() {
             true
         }
         val playbackApplied = applyPlaybackRoute()
+        updateProximityLock()
         if (communicationApplied || playbackApplied) lastAudioRouteError = ""
         return communicationApplied || playbackApplied
     }
@@ -526,6 +518,25 @@ class MainActivity : FlutterActivity() {
             val applied = track.setPreferredDevice(device)
             if (!applied) lastAudioRouteError = "Playback route switch failed."
             applied
+        }
+    }
+
+    private fun updateProximityLock() {
+        val inCall = micActive || audioTrack != null
+        val onEarpiece = !speakerphoneRequested &&
+            preferredPlaybackDevice()?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        if (inCall && onEarpiece) {
+            if (proximityLock == null) {
+                val power = getSystemService(POWER_SERVICE) as PowerManager
+                if (!power.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) return
+                proximityLock = power.newWakeLock(
+                    PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+                    "svg_app:proximity"
+                ).apply { setReferenceCounted(false) }
+            }
+            proximityLock?.let { if (!it.isHeld) it.acquire() }
+        } else {
+            proximityLock?.let { if (it.isHeld) it.release() }
         }
     }
 
@@ -574,15 +585,22 @@ class MainActivity : FlutterActivity() {
 
     private fun getAudioDebugInfo(): String {
         val audioManager = audioManager()
-        val preferred = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            audioTrack?.preferredDevice
-        } else {
-            null
+        val track = audioTrack
+        val preferred = track?.preferredDevice
+        val routed = track?.routedDevice
+        val expected = preferredPlaybackDevice()
+        val routeCheck = when {
+            track == null -> "no playback"
+            routed == null -> "not routed yet"
+            expected == null || routed.id == expected.id -> "ok"
+            else -> "MISMATCH, expected ${deviceLabel(expected)}"
         }
         return listOf(
             "Audio Devtools",
             "Native audio mode: ${audioModeName(audioManager.mode)}",
             "Playback preferred device: ${deviceLabel(preferred)}",
+            "Playback routed device: ${deviceLabel(routed)}",
+            "Playback route check: $routeCheck",
             "Speaker requested: $speakerphoneRequested",
             "Speaker applied: ${getAudioRoute() == "speaker"}",
             "Media volume: ${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)}/${audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}",

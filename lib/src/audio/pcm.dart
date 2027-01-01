@@ -15,8 +15,9 @@ Uint8List spatialPcm16(
   final output = Uint8List(frames * 4);
   final view = ByteData.sublistView(output);
   final angle = (pan.clamp(-1.0, 1.0) + 1) * math.pi / 4;
-  final left = math.cos(angle) * gain.clamp(0.0, 1.0);
-  final right = math.sin(angle) * gain.clamp(0.0, 1.0);
+  final volume = gain.clamp(0.0, 1.0);
+  final left = math.cos(angle) * volume;
+  final right = math.sin(angle) * volume;
   for (var i = 0; i < frames; i++) {
     final offset = i * channels * 2;
     final mono = channels == 1

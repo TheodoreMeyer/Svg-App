@@ -4,7 +4,7 @@ publish_to: 'none'
 repository: https://github.com/TheodoreMeyer/Svg-App
 issue_tracker: https://github.com/TheodoreMeyer/Svg-App/issues
 
-version: 1.1.0+4
+version: 1.1.1+5
 
 environment:
   sdk: ^3.12.1

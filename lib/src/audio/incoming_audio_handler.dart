@@ -5,66 +5,60 @@ import '../protocol/svg_v2_frame.dart';
 import 'audio_bridge.dart';
 import 'pcm.dart';
 
+/// Pan and gain are null for static (group) audio; a positional frame without the flags means pan 0 and gain 1. Level includes the distance fade.
+class SpeakerActivity {
+  const SpeakerActivity({required this.level, this.pan, this.gain});
+
+  final double level;
+  final double? pan;
+  final double? gain;
+}
+
 class IncomingAudioHandler {
-  IncomingAudioHandler(this._bridge);
+  IncomingAudioHandler(this._bridge, {this.onSpeaker});
 
   final AudioBridge _bridge;
+  final void Function(String uuid, SpeakerActivity? activity)? onSpeaker;
   int emptyOpusDecodes = 0;
 
   Future<DiagnosticsSnapshot> handle(
     Uint8List bytes,
     DiagnosticsSnapshot diagnostics, {
-    bool opusDecoder = false,
     bool Function()? isCurrent,
   }) async {
-    if (_looksLikeSvgV2(bytes)) {
-      return _handleSvgV2(bytes, diagnostics, opusDecoder, isCurrent);
-    }
-
-    final channels = bytes.lengthInBytes % 4 == 0 ? 2 : 1;
-    await _bridge.playPcm16(bytes, channels: channels);
-    return diagnostics.copyWith(
-      selectedAudioMode: 'legacy',
-      receivedLegacyFrames: diagnostics.receivedLegacyFrames + 1,
-      lastReceivedPcmChannels: channels,
-      lastReceivedPcmPeak: _pcmPeak(bytes),
-    );
-  }
-
-  Future<DiagnosticsSnapshot> _handleSvgV2(
-    Uint8List bytes,
-    DiagnosticsSnapshot diagnostics,
-    bool opusDecoder,
-    bool Function()? isCurrent,
-  ) async {
     try {
       final frame = SvgV2Frame.parse(bytes);
+      final sender = frame.senderUuid;
       // Simple Voice Chat ends a talk burst with an empty packet, which the plugin forwards as-is.
       if (frame.payload.isEmpty) {
+        if (sender != null) onSpeaker?.call(sender, null);
         return diagnostics.copyWith(
-          selectedAudioMode: 'svg-v2',
           receivedSvgV2Frames: diagnostics.receivedSvgV2Frames + 1,
         );
       }
-      if (frame.codec == SvgV2Codec.opus && !opusDecoder) {
-        return diagnostics.copyWith(
-          state: AppConnectionState.degraded,
-          selectedAudioMode: 'svg-v2',
-          decoderStatus: 'Opus receive unsupported.',
-          unsupportedOpusFrames: diagnostics.unsupportedOpusFrames + 1,
-          receivedSvgV2Frames: diagnostics.receivedSvgV2Frames + 1,
-        );
-      }
-      final pcm = frame.codec == SvgV2Codec.opus
-          ? await _bridge.decodeOpus(frame.payload, channels: frame.channels)
-          : frame.payload;
+      final pcm = await _bridge.decodeOpus(
+        frame.payload,
+        channels: frame.channels,
+      );
       if (isCurrent != null && !isCurrent()) return diagnostics;
-      if (frame.codec == SvgV2Codec.opus) {
-        if (pcm.isEmpty) {
-          emptyOpusDecodes++;
-          return diagnostics;
-        }
-        emptyOpusDecodes = 0;
+      if (pcm.isEmpty) {
+        emptyOpusDecodes++;
+        return diagnostics;
+      }
+      emptyOpusDecodes = 0;
+      if (sender != null) {
+        final gain = frame.isStatic
+            ? null
+            : (frame.hasDistance ? frame.gain : 1.0);
+        final pan = frame.isStatic ? null : (frame.hasPan ? frame.pan : 0.0);
+        onSpeaker?.call(
+          sender,
+          SpeakerActivity(
+            level: pcmLevel(pcm) * (gain ?? 1.0),
+            pan: pan,
+            gain: gain,
+          ),
+        );
       }
       final spatial = spatialPcm16(
         pcm,
@@ -74,10 +68,7 @@ class IncomingAudioHandler {
       );
       await _bridge.playPcm16(spatial, channels: 2);
       return diagnostics.copyWith(
-        selectedAudioMode: 'svg-v2',
-        decoderStatus: frame.codec == SvgV2Codec.opus
-            ? 'Native Opus ready'
-            : diagnostics.decoderStatus,
+        decoderStatus: 'Native Opus ready',
         receivedSvgV2Frames: diagnostics.receivedSvgV2Frames + 1,
         lastReceivedPcmChannels: 2,
         lastReceivedPcmPeak: _pcmPeak(spatial),
@@ -88,22 +79,17 @@ class IncomingAudioHandler {
       );
     }
   }
+}
 
-  bool _looksLikeSvgV2(Uint8List bytes) {
-    return bytes.lengthInBytes >= 3 &&
-        bytes[0] == 0x53 &&
-        bytes[1] == 0x56 &&
-        bytes[2] == 2;
-  }
+double pcmLevel(Uint8List bytes) => _pcmPeak(bytes) / 32768;
 
-  int _pcmPeak(Uint8List bytes) {
-    var peak = 0;
-    final data = ByteData.sublistView(bytes);
-    for (var offset = 0; offset + 1 < bytes.lengthInBytes; offset += 2) {
-      final sample = data.getInt16(offset, Endian.little);
-      final magnitude = sample == -32768 ? 32768 : sample.abs();
-      if (magnitude > peak) peak = magnitude;
-    }
-    return peak;
+int _pcmPeak(Uint8List bytes) {
+  var peak = 0;
+  final data = ByteData.sublistView(bytes);
+  for (var offset = 0; offset + 1 < bytes.lengthInBytes; offset += 2) {
+    final sample = data.getInt16(offset, Endian.little);
+    final magnitude = sample == -32768 ? 32768 : sample.abs();
+    if (magnitude > peak) peak = magnitude;
   }
+  return peak;
 }

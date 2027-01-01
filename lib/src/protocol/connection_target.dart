@@ -22,9 +22,6 @@ Future<Uri> websocketUriForServerWithDiscovery(
   String input, {
   DiscoveryFetcher? fetchDiscovery,
 }) async {
-  if (hasMinecraftServerPort(input)) {
-    throw const FormatException(minecraftServerPortWarning);
-  }
   if (!_shouldTryDiscovery(input)) return websocketUriForServer(input);
 
   final discoveryUri = Uri.https(input.trim(), discoveryPath);
@@ -58,26 +55,55 @@ Future<bool> internetReachable() async {
   return false;
 }
 
-Future<String?> discoverServerVersion(
-  Uri websocketUri, {
-  DiscoveryFetcher? fetchPage,
-}) async {
+Uri httpUriFor(Uri websocketUri, [String name = '']) {
   final segments = websocketUri.pathSegments;
-  if (segments.isEmpty || segments.last != 'ws') return null;
-  final root = segments.sublist(0, segments.length - 1);
-  final page = Uri(
+  final root = segments.isEmpty
+      ? const <String>[]
+      : segments.sublist(0, segments.length - 1);
+  final path = name.isEmpty
+      ? (root.isEmpty ? '/' : '/${root.join('/')}/')
+      : '/${[...root, name].join('/')}';
+  return Uri(
     scheme: websocketUri.scheme == 'wss' ? 'https' : 'http',
     host: websocketUri.host,
     port: websocketUri.hasPort ? websocketUri.port : null,
-    path: root.isEmpty ? '/' : '/${root.join('/')}/',
+    path: path,
   );
+}
+
+typedef ServerPageInfo = ({String? version, String? build});
+
+Future<ServerPageInfo> discoverServerInfo(
+  Uri websocketUri, {
+  DiscoveryFetcher? fetchPage,
+}) async {
   try {
     final body = await (fetchPage ?? _fetchDiscovery)(
-      page,
+      httpUriFor(websocketUri),
     ).timeout(const Duration(seconds: 3));
-    return body == null ? null : parseProjectVersion(body);
+    return body == null
+        ? (version: null, build: null)
+        : (version: parseProjectVersion(body), build: parseBuildId(body));
   } on Object {
-    return null;
+    return (version: null, build: null);
+  }
+}
+
+Future<String> fetchAuthType(
+  Uri websocketUri, {
+  DiscoveryFetcher? fetchConfig,
+}) async {
+  try {
+    final body = await (fetchConfig ?? _fetchDiscovery)(
+      httpUriFor(websocketUri, 'svg-web-config.json'),
+    ).timeout(const Duration(seconds: 3));
+    final decoded = body == null ? null : jsonDecode(body);
+    final type = decoded is Map ? decoded['authType'] : null;
+    return type is String && const {'password', 'token', 'both'}.contains(type)
+        ? type
+        : 'password';
+  } on Object {
+    return 'password';
   }
 }
 
@@ -123,12 +149,10 @@ bool _shouldTryDiscovery(String input) {
 Future<String?> _fetchDiscovery(Uri uri) async {
   final client = HttpClient();
   try {
-    final request = await client.getUrl(uri).timeout(
-          const Duration(seconds: 3),
-        );
-    final response = await request.close().timeout(
-          const Duration(seconds: 3),
-        );
+    final request = await client
+        .getUrl(uri)
+        .timeout(const Duration(seconds: 3));
+    final response = await request.close().timeout(const Duration(seconds: 3));
     if (response.statusCode == HttpStatus.notFound) return null;
     if (response.statusCode < 200 || response.statusCode >= 300) return null;
     return utf8.decodeStream(response).timeout(const Duration(seconds: 3));

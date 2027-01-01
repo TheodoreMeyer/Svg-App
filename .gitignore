@@ -1,8 +1,6 @@
-# Local tooling and agent state
 .agents/
 .codex/
 
-# Miscellaneous
 *.class
 *.log
 *.pyc
@@ -18,14 +16,12 @@
 .swiftpm/
 migrate_working_dir/
 
-# IDE/editor state
 *.iml
 *.ipr
 *.iws
 .idea/
 .vscode/
 
-# Flutter/Dart/Pub generated files
 **/doc/api/
 .dart_tool/
 lib/l10n/generated/
@@ -39,7 +35,6 @@ build/
 **/build/
 coverage/
 
-# Android generated/local files
 .gradle/
 android/.gradle/
 android/local.properties
@@ -49,16 +44,13 @@ android/app/release/
 android/**/GeneratedPluginRegistrant.java
 android/**/captures/
 
-# Release artifacts
 *.apk
 *.aab
 *.apks
 
-# Symbolication and obfuscation artifacts
 app.*.symbols
 app.*.map.json
 
-# Signing, secrets, and local environment files
 .env
 .env.*
 *.jks

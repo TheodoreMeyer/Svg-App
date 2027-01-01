@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'connection_policy.dart';
+import 'connection_target.dart';
 import 'packets.dart';
 
-typedef VoiceWebSocketConnector = Future<VoiceWebSocket> Function(Uri uri);
+typedef VoiceWebSocketConnector =
+    Future<VoiceWebSocket> Function(Uri uri, List<String> protocols);
+typedef AuthRequester =
+    Future<String> Function(Uri uri, Map<String, Object?> body);
 
 abstract interface class VoiceWebSocket {
   int? get closeCode;
@@ -22,12 +25,27 @@ abstract interface class VoiceWebSocket {
   Future<void> close();
 }
 
+class AuthRejected implements Exception {
+  const AuthRejected(this.status, this.message);
+
+  final int status;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class SimpleVoiceClient {
-  SimpleVoiceClient(this.websocketUri, {VoiceWebSocketConnector? connector})
-    : _connector = connector ?? _connectWebSocket;
+  SimpleVoiceClient(
+    this.websocketUri, {
+    VoiceWebSocketConnector? connector,
+    AuthRequester? authRequester,
+  }) : _connector = connector ?? _connectWebSocket,
+       _authRequester = authRequester ?? _postAuth;
 
   final Uri websocketUri;
   final VoiceWebSocketConnector _connector;
+  final AuthRequester _authRequester;
   VoiceWebSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
   bool _manualClose = false;
@@ -35,7 +53,8 @@ class SimpleVoiceClient {
   bool _transferring = false;
   bool _capabilitiesSent = false;
   int _generation = 0;
-  List<String> _targets = supportedTargetServerVersions;
+  String _serverVersion = targetServerVersion;
+  String _serverBuild = defaultServerBuild;
 
   Future<void> connect({
     required String username,
@@ -44,43 +63,24 @@ class SimpleVoiceClient {
     required void Function(Uint8List bytes) onAudioFrame,
     required void Function(int? code, String reason) onClosed,
     void Function()? onJoinAttempt,
-    String? discoveredVersion,
+    String serverVersion = targetServerVersion,
+    String serverBuild = defaultServerBuild,
   }) async {
     final generation = ++_generation;
-    _targets = serverVersionTargets(discoveredVersion);
+    _serverVersion = serverVersion;
+    _serverBuild = serverBuild;
     _manualClose = false;
     _authenticated = false;
     _transferring = false;
     _capabilitiesSent = false;
-    await _connectWithServerVersion(
+    final body = authBody(
       username: username,
       password: password,
-      onControlPacket: onControlPacket,
-      onAudioFrame: onAudioFrame,
-      onClosed: onClosed,
-      targetIndex: 0,
-      generation: generation,
-      onJoinAttempt: onJoinAttempt,
+      serverVersion: serverVersion,
+      serverBuild: serverBuild,
     );
-  }
-
-  Future<void> _connectWithServerVersion({
-    required String username,
-    required String password,
-    required void Function(Map<String, Object?> packet) onControlPacket,
-    required void Function(Uint8List bytes) onAudioFrame,
-    required void Function(int? code, String reason) onClosed,
-    required int targetIndex,
-    required int generation,
-    void Function()? onJoinAttempt,
-  }) async {
-    if (generation != _generation || _manualClose) return;
-    onJoinAttempt?.call();
-    final socket = await _connector(websocketUri);
-    if (generation != _generation || _manualClose) {
-      await socket.close();
-      return;
-    }
+    final socket = await _openSocket(body, generation, onJoinAttempt);
+    if (socket == null) return;
     _socket = socket;
     _subscription = socket.listen(
       (event) {
@@ -89,12 +89,6 @@ class SimpleVoiceClient {
           final decoded = jsonDecode(event);
           if (decoded is Map) {
             final packet = Map<String, Object?>.from(decoded);
-            if (_shouldSuppressRetryableCompatibilityError(
-              packet: packet,
-              targetIndex: targetIndex,
-            )) {
-              return;
-            }
             if (isConnectedStatusPacket(packet)) {
               _authenticated = true;
               _transferring = false;
@@ -110,71 +104,39 @@ class SimpleVoiceClient {
       onDone: () {
         if (generation != _generation || !identical(_socket, socket)) return;
         _socket = null;
-        final code = socket.closeCode;
-        final reason = socket.closeReason ?? '';
-        if (_shouldRetryWithNextServerVersion(
-          closeCode: code,
-          reason: reason,
-          targetIndex: targetIndex,
-        )) {
-          unawaited(
-            _connectWithServerVersion(
-              username: username,
-              password: password,
-              onControlPacket: onControlPacket,
-              onAudioFrame: onAudioFrame,
-              onClosed: onClosed,
-              targetIndex: targetIndex + 1,
-              generation: generation,
-              onJoinAttempt: onJoinAttempt,
-            ).catchError((Object error) {
-              if (generation == _generation && !_manualClose) {
-                onClosed(null, error.toString());
-              }
-            }),
-          );
-          return;
-        }
         _authenticated = false;
-        onClosed(code, reason);
+        onClosed(socket.closeCode, socket.closeReason ?? '');
       },
     );
-    socket.add(
-      jsonEncode(
-        joinPacket(
-          username: username,
-          password: password,
-          serverVersion: _targets[targetIndex],
-        ),
-      ),
-    );
   }
 
-  bool _shouldRetryWithNextServerVersion({
-    required int? closeCode,
-    required String reason,
-    required int targetIndex,
-  }) {
-    return !_manualClose &&
-        !_authenticated &&
-        closeCode == outdatedClientCloseCode &&
-        reason.trim() == appProtocolUnsupportedReason &&
-        _hasNextServerVersion(targetIndex);
-  }
-
-  bool _shouldSuppressRetryableCompatibilityError({
-    required Map<String, Object?> packet,
-    required int targetIndex,
-  }) {
-    return !_manualClose &&
-        !_authenticated &&
-        controlPacketType(packet) == 'error' &&
-        controlPacketMessage(packet) == appProtocolUnsupportedMessage &&
-        _hasNextServerVersion(targetIndex);
-  }
-
-  bool _hasNextServerVersion(int targetIndex) {
-    return targetIndex + 1 < _targets.length;
+  // A ticket is single use: a rejected upgrade (HTTP 403) gets one fresh login, then the error surfaces.
+  Future<VoiceWebSocket?> _openSocket(
+    Map<String, Object?> body,
+    int generation,
+    void Function()? onJoinAttempt,
+  ) async {
+    for (var attempt = 0; ; attempt++) {
+      if (generation != _generation || _manualClose) return null;
+      onJoinAttempt?.call();
+      final ticket = await _authRequester(
+        httpUriFor(websocketUri, 'auth'),
+        body,
+      );
+      if (generation != _generation || _manualClose) return null;
+      try {
+        final socket = await _connector(websocketUri, [
+          websocketSubprotocol,
+          ticket,
+        ]);
+        if (generation == _generation && !_manualClose) return socket;
+        await socket.close();
+        return null;
+      } on WebSocketException catch (error) {
+        final rejected = error.message.toLowerCase().contains('not upgraded');
+        if (!rejected || attempt > 0) rethrow;
+      }
+    }
   }
 
   void sendChat(String message) {
@@ -182,21 +144,20 @@ class SimpleVoiceClient {
     _socket?.add(jsonEncode(chatPacket(message)));
   }
 
-  void sendCapabilities({
-    bool opusEncoder = false,
-    bool opusDecoder = false,
-    bool renegotiate = false,
-  }) {
+  void sendCapabilities() {
     if (!_authenticated ||
         _transferring ||
-        (_capabilitiesSent && !renegotiate) ||
+        _capabilitiesSent ||
         _socket == null) {
       return;
     }
     _capabilitiesSent = true;
     _socket?.add(
       jsonEncode(
-        capabilitiesPacket(opusEncoder: opusEncoder, opusDecoder: opusDecoder),
+        capabilitiesPacket(
+          serverVersion: _serverVersion,
+          serverBuild: _serverBuild,
+        ),
       ),
     );
   }
@@ -218,12 +179,50 @@ class SimpleVoiceClient {
   }
 }
 
-Future<VoiceWebSocket> _connectWebSocket(Uri uri) async {
+Future<VoiceWebSocket> _connectWebSocket(
+  Uri uri,
+  List<String> protocols,
+) async {
   final socket = await WebSocket.connect(
     uri.toString(),
+    protocols: protocols,
     compression: CompressionOptions.compressionOff,
   );
   return _IoVoiceWebSocket(socket);
+}
+
+Future<String> _postAuth(Uri uri, Map<String, Object?> body) async {
+  final client = HttpClient();
+  try {
+    final request = await client.postUrl(uri);
+    request.headers.contentType = ContentType.json;
+    request.add(utf8.encode(jsonEncode(body)));
+    final response = await request.close();
+    final text = await utf8.decodeStream(response);
+    Object? decoded;
+    try {
+      decoded = jsonDecode(text);
+    } on FormatException {
+      decoded = null;
+    }
+    final json = decoded is Map ? decoded : const {};
+    final ticket = json['ticket'];
+    if (response.statusCode == HttpStatus.ok &&
+        json['ok'] == true &&
+        ticket is String &&
+        ticket.isNotEmpty) {
+      return ticket;
+    }
+    if (const {400, 401, 413}.contains(response.statusCode)) {
+      throw AuthRejected(
+        response.statusCode,
+        json['message']?.toString() ?? '',
+      );
+    }
+    throw HttpException('Login failed with HTTP ${response.statusCode}.');
+  } finally {
+    client.close(force: true);
+  }
 }
 
 class _IoVoiceWebSocket implements VoiceWebSocket {
@@ -249,7 +248,5 @@ class _IoVoiceWebSocket implements VoiceWebSocket {
   }
 
   @override
-  Future<void> close() async {
-    await _socket.close();
-  }
+  Future<void> close() => _socket.close();
 }

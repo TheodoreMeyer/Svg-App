@@ -88,9 +88,9 @@ class NativeAudioBridge implements AudioBridge {
   @override
   Future<AudioCodecSupport> prepareCodecs() async {
     try {
-      final result = await _methodChannel.invokeMapMethod<String, Object?>(
-        'prepareCodecs',
-      ).timeout(const Duration(seconds: 3));
+      final result = await _methodChannel
+          .invokeMapMethod<String, Object?>('prepareCodecs')
+          .timeout(const Duration(seconds: 3));
       return AudioCodecSupport(
         encoder: result?['encoder'] == true,
         decoder: result?['decoder'] == true,
@@ -143,26 +143,22 @@ class NativeAudioBridge implements AudioBridge {
   }
 
   @override
-  Future<bool> requestMicPermission() async {
-    return _boolCall(
-      'requestMicPermission',
-      onSuccess: (granted) => _state = _state.copyWith(
-        micPermissionGranted: granted,
-        lastError: granted ? '' : 'Microphone permission denied.',
-      ),
-    );
-  }
+  Future<bool> requestMicPermission() => _boolCall(
+    'requestMicPermission',
+    onSuccess: (granted) => _state = _state.copyWith(
+      micPermissionGranted: granted,
+      lastError: granted ? '' : 'Microphone permission denied.',
+    ),
+  );
 
   @override
-  Future<bool> startMic() async {
-    return _boolCall(
-      'startMic',
-      onSuccess: (started) => _state = _state.copyWith(
-        micRunning: started,
-        lastError: started ? '' : 'Microphone capture failed to start.',
-      ),
-    );
-  }
+  Future<bool> startMic() => _boolCall(
+    'startMic',
+    onSuccess: (started) => _state = _state.copyWith(
+      micRunning: started,
+      lastError: started ? '' : 'Microphone capture failed to start.',
+    ),
+  );
 
   @override
   Future<void> stopMic() async {

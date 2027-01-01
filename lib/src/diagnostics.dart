@@ -16,13 +16,9 @@ class DiagnosticsSnapshot {
     this.state = AppConnectionState.idle,
     this.lastCloseCode,
     this.lastCloseReason = '',
-    this.selectedAudioMode = 'legacy',
-    this.selectedMicFormat = 'pcm16le',
     this.decoderStatus = 'not enabled',
     this.malformedFrames = 0,
-    this.receivedLegacyFrames = 0,
     this.receivedSvgV2Frames = 0,
-    this.unsupportedOpusFrames = 0,
     this.micPacketsSent = 0,
     this.micPermissionGranted = false,
     this.micRunning = false,
@@ -42,13 +38,9 @@ class DiagnosticsSnapshot {
   final AppConnectionState state;
   final int? lastCloseCode;
   final String lastCloseReason;
-  final String selectedAudioMode;
-  final String selectedMicFormat;
   final String decoderStatus;
   final int malformedFrames;
-  final int receivedLegacyFrames;
   final int receivedSvgV2Frames;
-  final int unsupportedOpusFrames;
   final int micPacketsSent;
   final bool micPermissionGranted;
   final bool micRunning;
@@ -68,13 +60,9 @@ class DiagnosticsSnapshot {
     AppConnectionState? state,
     int? lastCloseCode,
     String? lastCloseReason,
-    String? selectedAudioMode,
-    String? selectedMicFormat,
     String? decoderStatus,
     int? malformedFrames,
-    int? receivedLegacyFrames,
     int? receivedSvgV2Frames,
-    int? unsupportedOpusFrames,
     int? micPacketsSent,
     bool? micPermissionGranted,
     bool? micRunning,
@@ -94,14 +82,9 @@ class DiagnosticsSnapshot {
       state: state ?? this.state,
       lastCloseCode: lastCloseCode ?? this.lastCloseCode,
       lastCloseReason: lastCloseReason ?? this.lastCloseReason,
-      selectedAudioMode: selectedAudioMode ?? this.selectedAudioMode,
-      selectedMicFormat: selectedMicFormat ?? this.selectedMicFormat,
       decoderStatus: decoderStatus ?? this.decoderStatus,
       malformedFrames: malformedFrames ?? this.malformedFrames,
-      receivedLegacyFrames: receivedLegacyFrames ?? this.receivedLegacyFrames,
       receivedSvgV2Frames: receivedSvgV2Frames ?? this.receivedSvgV2Frames,
-      unsupportedOpusFrames:
-          unsupportedOpusFrames ?? this.unsupportedOpusFrames,
       micPacketsSent: micPacketsSent ?? this.micPacketsSent,
       micPermissionGranted: micPermissionGranted ?? this.micPermissionGranted,
       micRunning: micRunning ?? this.micRunning,
@@ -124,13 +107,9 @@ class DiagnosticsSnapshot {
       'WebSocket: ${websocketUrl.isEmpty ? 'not connected' : websocketUrl}',
       'State: ${state.name}',
       'Last close: ${lastCloseCode ?? 'none'} $lastCloseReason'.trim(),
-      'Audio: $selectedAudioMode',
-      'Microphone format: $selectedMicFormat',
       'Decoder: $decoderStatus',
       'Malformed frames: $malformedFrames',
-      'Legacy frames: $receivedLegacyFrames',
       'svg-v2 frames: $receivedSvgV2Frames',
-      'Unsupported Opus frames: $unsupportedOpusFrames',
       'Mic packets sent: $micPacketsSent',
       'Mic permission: ${micPermissionGranted ? 'granted' : 'not granted'}',
       'Mic running: $micRunning',
